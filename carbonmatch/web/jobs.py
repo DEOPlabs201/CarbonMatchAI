@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sqlite3
 import tempfile
 import threading
 import uuid
@@ -14,6 +13,7 @@ from typing import Any
 
 from carbonmatch.agents.loop import reset_stream_listener, set_stream_listener
 from carbonmatch.config import cfg
+from carbonmatch.db import db_error_types
 from carbonmatch.epd.schema import EPDRecord
 from carbonmatch.orchestrate import (
     AssessmentStopped,
@@ -379,7 +379,7 @@ def start_assessment_job(
                 job.status = "stopped"
                 job.progress_text = "Assessment stopped"
             return
-        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, ValueError, *db_error_types()) as exc:
             thread_store.finish_run(
                 workspace_id,
                 run_id,

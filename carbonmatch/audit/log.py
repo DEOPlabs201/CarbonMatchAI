@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from pathlib import Path
+
+from carbonmatch.db import db_connection, mysql_enabled
 
 from .models import AuditRecord
 
@@ -27,38 +28,62 @@ class AuditLog:
         self._lock = threading.Lock()
         self.records: list[AuditRecord] = []
         self.db_path = db_path
-        if db_path is not None:
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(db_path, timeout=30) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS audit_log (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        timestamp TEXT,
-                        assessment_id TEXT,
-                        model_hash TEXT,
-                        global_id TEXT,
-                        portion_index INTEGER,
-                        agent TEXT,
-                        model_id TEXT,
-                        prompt_version TEXT,
-                        tool_calls_json TEXT,
-                        decision_json TEXT,
-                        evidence_ref TEXT,
-                        tier INTEGER,
-                        tokens_in INTEGER,
-                        tokens_out INTEGER,
-                        cost_usd REAL,
-                        cache_hit INTEGER
+        if self.db_path is not None or mysql_enabled():
+            with db_connection(self.db_path) as conn:
+                if conn.is_mysql:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS audit_log (
+                            id INT AUTO_INCREMENT PRIMARY KEY,
+                            timestamp VARCHAR(64),
+                            assessment_id VARCHAR(64),
+                            model_hash VARCHAR(128),
+                            global_id VARCHAR(128),
+                            portion_index INT,
+                            agent VARCHAR(64),
+                            model_id VARCHAR(128),
+                            prompt_version VARCHAR(64),
+                            tool_calls_json LONGTEXT,
+                            decision_json LONGTEXT,
+                            evidence_ref TEXT,
+                            tier INT,
+                            tokens_in INT,
+                            tokens_out INT,
+                            cost_usd DOUBLE,
+                            cache_hit INT
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                        """
                     )
-                    """
-                )
+                else:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS audit_log (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            timestamp TEXT,
+                            assessment_id TEXT,
+                            model_hash TEXT,
+                            global_id TEXT,
+                            portion_index INTEGER,
+                            agent TEXT,
+                            model_id TEXT,
+                            prompt_version TEXT,
+                            tool_calls_json TEXT,
+                            decision_json TEXT,
+                            evidence_ref TEXT,
+                            tier INTEGER,
+                            tokens_in INTEGER,
+                            tokens_out INTEGER,
+                            cost_usd REAL,
+                            cache_hit INTEGER
+                        )
+                        """
+                    )
 
     def append(self, record: AuditRecord) -> None:
         with self._lock:
             self.records.append(record)
-            if self.db_path is not None:
-                with sqlite3.connect(self.db_path, timeout=30) as conn:
+            if self.db_path is not None or mysql_enabled():
+                with db_connection(self.db_path) as conn:
                     conn.execute(
                         """
                         INSERT INTO audit_log (
