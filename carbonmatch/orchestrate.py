@@ -337,15 +337,19 @@ def run_assessment(
         epd_corpus = list(epd_records)
     else:
         corpus_path = resolve_epd_corpus_path(epd_path)
-        report_progress(
-            "started",
-            "EPD_LOAD",
-            "assessment-wide",
-            f"Loading {corpus_path}",
-        )
-        epd_corpus = load_epd_corpus(corpus_path)
-        corpus_label = str(corpus_path)
-    if db_path is not None:
+        if corpus_path is not None:
+            report_progress(
+                "started",
+                "EPD_LOAD",
+                "assessment-wide",
+                f"Loading {corpus_path}",
+            )
+            epd_corpus = load_epd_corpus(corpus_path)
+            corpus_label = str(corpus_path)
+        else:
+            epd_corpus = []
+            corpus_label = "none"
+    if db_path is not None and epd_corpus:
         SQLiteWorkspaceStore(db_path).save_epd_corpus(
             None,
             source_name=corpus_label,
