@@ -587,9 +587,46 @@ function renderReviewView() {
   });
 }
 
+const IFC_TYPE_LABELS = {
+  IfcWall: "Wall",
+  IfcWallStandardCase: "Wall",
+  IfcCurtainWall: "Curtain Wall",
+  IfcWindow: "Window",
+  IfcDoor: "Door",
+  IfcSlab: "Slab / Floor",
+  IfcRoof: "Roof",
+  IfcBeam: "Beam",
+  IfcColumn: "Column",
+  IfcMember: "Structural Member",
+  IfcPlate: "Plate / Panel",
+  IfcStair: "Stair",
+  IfcStairFlight: "Stair",
+  IfcRailing: "Railing",
+  IfcCovering: "Covering / Finish",
+  IfcFooting: "Foundation / Footing",
+  IfcPile: "Pile",
+  IfcRamp: "Ramp",
+  IfcRampFlight: "Ramp",
+  IfcBuildingElementProxy: "Proxy Element",
+};
+
+function formatIfcType(ifcClass) {
+  if (!ifcClass) return "";
+  if (IFC_TYPE_LABELS[ifcClass]) return IFC_TYPE_LABELS[ifcClass];
+  const stripped = ifcClass.startsWith("Ifc") ? ifcClass.slice(3) : ifcClass;
+  return stripped.replace(/(?<!^)([A-Z])/g, " $1");
+}
+
+function formatPortionHeading(portion) {
+  const typeLabel = formatIfcType(portion.ifc_class);
+  const name = portion.name;
+  const base = name && name !== typeLabel ? `${typeLabel} · ${name}` : (typeLabel || name || "");
+  return portion.container ? `${base} (${portion.container})` : base;
+}
+
 function renderReviewCard(key, req, portionsMap, answers) {
   const portion = portionsMap[req.target];
-  const heading = portion ? `${portion.name || portion.ifc_class}${portion.container ? ` (${portion.container})` : ""}` : req.target;
+  const heading = portion ? formatPortionHeading(portion) : (req.display_label || req.target);
   const existing = answers[key];
   const isSaved = key in answers;
   const confBadge = req.confidence != null ? `<span class="pill pill-neutral">Conf ${Math.round(req.confidence * 100)}%</span>` : "";

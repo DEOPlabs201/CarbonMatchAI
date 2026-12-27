@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20,500,0,0" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='2') }}" />
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -67,24 +67,24 @@
       <nav class="sidebar-nav" id="sidebar-nav">
         <button class="nav-item active" data-page="assessment">
           <span class="material-symbols-rounded">upload_file</span>
-          <span>1. Assessment</span>
+          <span>Assessment</span>
         </button>
         <button class="nav-item" data-page="review">
           <span class="material-symbols-rounded">fact_check</span>
-          <span>2. Review queue</span>
+          <span>Review queue</span>
           <span id="nav-review-badge" class="nav-badge hidden">0</span>
         </button>
         <button class="nav-item" data-page="results">
           <span class="material-symbols-rounded">bar_chart</span>
-          <span>3. Results</span>
+          <span>Results</span>
         </button>
         <button class="nav-item" data-page="epds">
           <span class="material-symbols-rounded">library_books</span>
-          <span>4. EPD Library</span>
+          <span>EPD Library</span>
         </button>
         <button class="nav-item" data-page="history">
           <span class="material-symbols-rounded">history</span>
-          <span>5. Execution history</span>
+          <span>Execution history</span>
         </button>
       </nav>
     </aside>
@@ -361,6 +361,6 @@
     </main>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js', v='2') }}"></script>
 </body>
 </html>

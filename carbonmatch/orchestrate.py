@@ -74,6 +74,47 @@ class ReviewRequest:
     candidates: tuple[EPDRecord, ...] = ()
     available_units: tuple[str, ...] = ()
     available_quantities: tuple[str, ...] = ()
+    display_label: str | None = None
+
+
+_IFC_TYPE_LABELS: dict[str, str] = {
+    "IfcWall": "Wall",
+    "IfcWallStandardCase": "Wall",
+    "IfcCurtainWall": "Curtain Wall",
+    "IfcWindow": "Window",
+    "IfcDoor": "Door",
+    "IfcSlab": "Slab / Floor",
+    "IfcRoof": "Roof",
+    "IfcBeam": "Beam",
+    "IfcColumn": "Column",
+    "IfcMember": "Structural Member",
+    "IfcPlate": "Plate / Panel",
+    "IfcStair": "Stair",
+    "IfcStairFlight": "Stair",
+    "IfcRailing": "Railing",
+    "IfcCovering": "Covering / Finish",
+    "IfcFooting": "Foundation / Footing",
+    "IfcPile": "Pile",
+    "IfcRamp": "Ramp",
+    "IfcRampFlight": "Ramp",
+    "IfcBuildingElementProxy": "Proxy Element",
+}
+
+
+def _human_ifc_type(ifc_class: str) -> str:
+    """Convert an IFC class name into a plain-English building part label."""
+    if ifc_class in _IFC_TYPE_LABELS:
+        return _IFC_TYPE_LABELS[ifc_class]
+    stripped = ifc_class[3:] if ifc_class.startswith("Ifc") else ifc_class
+    return re.sub(r"(?<!^)(?=[A-Z])", " ", stripped)
+
+
+def _format_element_display_label(rec: ElementRecord) -> str:
+    """Format a plain-English building type, element name, and storey label."""
+    type_label = _human_ifc_type(rec.ifc_class)
+    name = rec.evidence.name
+    base = f"{type_label} · {name}" if name and name != type_label else type_label
+    return f"{base} ({rec.container})" if rec.container else base
 
 
 class PortionAssessment(BaseModel):
@@ -426,6 +467,7 @@ def run_assessment(
                             "Material interpretation is low-confidence or returned a "
                             "generic material."
                         ),
+                        display_label=_format_element_display_label(rec),
                     )
                 )
                 if isinstance(reviewed_material, ManualFactorInput):
@@ -693,6 +735,7 @@ def run_assessment(
                                     f"({quantity.source}, {quantity.net_or_gross})"
                                     for kind, quantity in rec.quantities.items()
                                 ),
+                                display_label=_format_element_display_label(rec),
                             )
                         )
                         if isinstance(review_input, ManualFactorInput):
@@ -822,6 +865,7 @@ def run_assessment(
                                 ),
                                 confidence=estimate_confidence,
                                 candidates=tuple(candidate_records),
+                                display_label=_format_element_display_label(rec),
                             )
                         )
                         if isinstance(review_input, ManualFactorInput):

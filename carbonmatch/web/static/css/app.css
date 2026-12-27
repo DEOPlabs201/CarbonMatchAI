@@ -840,7 +840,7 @@ html, body {
 /* Stack & Review Cards */
 .stack-list { display: flex; flex-direction: column; gap: 10px; }
 .review-action-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 12px; }
-.review-card-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+.review-card-top { display: flex; justify-content: flex-start; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
 .review-form-row { display: flex; gap: 10px; align-items: flex-end; margin-top: 10px; flex-wrap: wrap; }
 
 .chart-wrap { position: relative; height: 240px; width: 100%; }

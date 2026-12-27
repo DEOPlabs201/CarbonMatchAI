@@ -153,6 +153,7 @@ def _serialize_request(request: ReviewRequest) -> dict[str, Any]:
     return {
         "kind": request.kind,
         "target": request.target,
+        "display_label": request.display_label,
         "suggested_value": request.suggested_value,
         "reason": request.reason,
         "confidence": request.confidence,
@@ -177,6 +178,7 @@ def _deserialize_request(payload: dict[str, Any]) -> ReviewRequest:
         ),
         available_units=tuple(payload["available_units"]),
         available_quantities=tuple(payload["available_quantities"]),
+        display_label=payload.get("display_label"),
     )
 
 
@@ -1340,7 +1342,7 @@ def _render_review_request(
     widget_key = _request_widget_key(request)
     existing = st.session_state.review_answers.get(key)
     is_saved = key in st.session_state.review_answers
-    heading = display_label or request.target
+    heading = display_label or request.display_label or request.target
     kind_label = request.kind.replace("_", " ").title()
     conf_badge = (
         f" {_badge_html(f'Conf {request.confidence:.0%}', 'neutral')}"

@@ -44,6 +44,7 @@ def serialize_request(request: ReviewRequest) -> dict[str, Any]:
     return {
         "kind": request.kind,
         "target": request.target,
+        "display_label": request.display_label,
         "reason": request.reason,
         "suggested_value": request.suggested_value,
         "confidence": request.confidence,
@@ -65,6 +66,7 @@ def deserialize_request(payload: dict[str, Any]) -> ReviewRequest:
         candidates=tuple(
             EPDRecord.model_validate(item) for item in payload.get("candidates", ())
         ),
+        display_label=payload.get("display_label"),
     )
 
 
