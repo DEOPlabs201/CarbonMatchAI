@@ -528,6 +528,15 @@ function renderReviewView() {
   document.getElementById("rev-mat-count").textContent = materialItems.length;
   document.getElementById("rev-other-count").textContent = otherItems.length + proxyTargets.length;
 
+  // Auto-select "EPD, Factor & Proxy" when there are no material items left
+  if (materialItems.length === 0 && (otherItems.length + proxyTargets.length) > 0) {
+    document.querySelectorAll("#review-tabs .tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === "rev-tab-other");
+    });
+    document.getElementById("rev-tab-material").classList.remove("active");
+    document.getElementById("rev-tab-other").classList.add("active");
+  }
+
   const portionsMap = {};
   (ws.summary?.portions || []).forEach((p) => {
     portionsMap[`${p.global_id}#${p.portion_index}`] = p;
