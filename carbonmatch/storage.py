@@ -57,15 +57,35 @@ def _get_s3_client() -> Any:
         return _S3_CLIENT
 
 
-def upload_ifc_bytes(key: str, data: bytes) -> None:
-    """Upload raw IFC bytes to the configured S3 bucket."""
+def upload_bytes(
+    key: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+) -> None:
+    """Upload raw bytes to the configured S3 bucket."""
     client = _get_s3_client()
     client.put_object(
         Bucket=cfg.s3_bucket_name,
         Key=key,
         Body=data,
-        ContentType="application/octet-stream",
+        ContentType=content_type,
     )
+
+
+def delete_object(key: str) -> None:
+    """Best-effort delete of an object from the configured S3 bucket."""
+    if not s3_enabled() or not key:
+        return
+    try:
+        client = _get_s3_client()
+        client.delete_object(Bucket=cfg.s3_bucket_name, Key=key)
+    except Exception as exc:
+        logger.warning("Failed to delete S3 object %s: %s", key, exc)
+
+
+def upload_ifc_bytes(key: str, data: bytes) -> None:
+    """Upload raw IFC bytes to the configured S3 bucket."""
+    upload_bytes(key, data, content_type="application/octet-stream")
 
 
 def download_ifc_bytes(key: str) -> bytes:
@@ -77,10 +97,4 @@ def download_ifc_bytes(key: str) -> bytes:
 
 def delete_ifc_object(key: str) -> None:
     """Best-effort delete of an IFC object from the configured S3 bucket."""
-    if not s3_enabled() or not key:
-        return
-    try:
-        client = _get_s3_client()
-        client.delete_object(Bucket=cfg.s3_bucket_name, Key=key)
-    except Exception as exc:
-        logger.warning("Failed to delete S3 object %s: %s", key, exc)
+    delete_object(key)
