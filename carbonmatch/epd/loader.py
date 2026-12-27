@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import tempfile
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import httpx
 
 from carbonmatch.config import cfg
+from carbonmatch.storage import delete_object, s3_enabled, upload_bytes
 
 logger = logging.getLogger(__name__)
 from scripts.fetch_epd_australasia import (
@@ -86,8 +88,7 @@ def _fetch_live_oekobaudat(
     stop_event: threading.Event | None = None,
 ) -> tuple[list[EPDRecord], str | None]:
     records: list[EPDRecord] = []
-    cache_dir = cfg.db_path.parent / "raw" / "oekobaudat" / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    use_s3 = s3_enabled()
     failed = 0
     try:
         with httpx.Client(timeout=30.0, follow_redirects=True) as client:
@@ -105,6 +106,7 @@ def _fetch_live_oekobaudat(
                 process_uuid = str(summary.get("uuid") or "")
                 if not process_uuid:
                     continue
+                s3_key: str | None = None
                 try:
                     if progress_callback:
                         pct = 35 + int(index * 55 / total)
@@ -115,9 +117,16 @@ def _fetch_live_oekobaudat(
                     detail = fetch_detail(
                         client,
                         process_uuid,
-                        cache_dir=cache_dir,
+                        cache_dir=None,
                         delay_s=0.0,
                     )
+                    if use_s3:
+                        s3_key = f"raw/oekobaudat/{process_uuid}.json"
+                        upload_bytes(
+                            s3_key,
+                            json.dumps(detail, ensure_ascii=False).encode("utf-8"),
+                            content_type="application/json",
+                        )
                     record = parse_oekobaudat_record(
                         summary,
                         detail,
@@ -136,6 +145,9 @@ def _fetch_live_oekobaudat(
                     failed += 1
                     logger.warning("%s: skipped process %s (%s)", source.name, process_uuid, exc)
                     continue
+                finally:
+                    if s3_key is not None:
+                        delete_object(s3_key)
     except (httpx.HTTPError, OSError, ValueError) as exc:
         return records, f"{source.name}: {exc}"
 
@@ -156,64 +168,65 @@ def _fetch_live_australasia(
 ) -> tuple[list[EPDRecord], str | None]:
     records: list[EPDRecord] = []
     search_url = f"{source.base_url.rstrip('/')}/epd-search/"
-    pdf_dir = cfg.db_path.parent / "raw" / "epd-australasia" / "pdfs"
-    pdf_dir.mkdir(parents=True, exist_ok=True)
+    use_s3 = s3_enabled()
     failed = 0
     try:
-        with httpx.Client(
-            timeout=30.0,
-            follow_redirects=True,
-            headers=AUSTRALASIA_HEADERS,
-        ) as client:
-            if progress_callback:
-                progress_callback(20, f"{source.name}: requesting search page...")
-            response = client.get(search_url)
-            response.raise_for_status()
-            product_urls = extract_product_links_from_search_html(
-                response.text,
-                base_url=search_url,
-            )
-            if limit is not None:
-                product_urls = product_urls[:limit]
-            if progress_callback:
-                progress_callback(
-                    30,
-                    f"{source.name}: discovered {len(product_urls)} EPD pages",
+        with tempfile.TemporaryDirectory(prefix="carbonmatch-epd-aus-") as tmp_dir:
+            pdf_dir = Path(tmp_dir)
+            with httpx.Client(
+                timeout=30.0,
+                follow_redirects=True,
+                headers=AUSTRALASIA_HEADERS,
+            ) as client:
+                if progress_callback:
+                    progress_callback(20, f"{source.name}: requesting search page...")
+                response = client.get(search_url)
+                response.raise_for_status()
+                product_urls = extract_product_links_from_search_html(
+                    response.text,
+                    base_url=search_url,
                 )
+                if limit is not None:
+                    product_urls = product_urls[:limit]
+                if progress_callback:
+                    progress_callback(
+                        30,
+                        f"{source.name}: discovered {len(product_urls)} EPD pages",
+                    )
 
-            for index, url in enumerate(product_urls):
-                _check_fetch_control(pause_event, stop_event)
-                try:
-                    if progress_callback:
-                        pct = 30 + int((index + 1) * 45 / max(1, len(product_urls)))
-                        progress_callback(
-                            pct,
-                            f"{source.name}: loading EPD page {index + 1}/{len(product_urls)}",
+                for index, url in enumerate(product_urls):
+                    _check_fetch_control(pause_event, stop_event)
+                    try:
+                        if progress_callback:
+                            pct = 30 + int((index + 1) * 45 / max(1, len(product_urls)))
+                            progress_callback(
+                                pct,
+                                f"{source.name}: loading EPD page {index + 1}/{len(product_urls)}",
+                            )
+                        product_response = client.get(url)
+                        product_response.raise_for_status()
+                        product_name = extract_product_name_from_html(
+                            product_response.text
                         )
-                    product_response = client.get(url)
-                    product_response.raise_for_status()
-                    product_name = extract_product_name_from_html(
-                        product_response.text
-                    )
-                    downloads = extract_downloads_from_product_html(
-                        product_response.text,
-                        base_url=url,
-                    )
-                    if progress_callback:
-                        progress_callback(
-                            pct,
-                            f"{source.name}: found {len(downloads)} PDF(s) on page {index + 1}",
+                        downloads = extract_downloads_from_product_html(
+                            product_response.text,
+                            base_url=url,
                         )
-                    for download_index, item in enumerate(downloads):
-                        _check_fetch_control(pause_event, stop_event)
-                        try:
+                        if progress_callback:
+                            progress_callback(
+                                pct,
+                                f"{source.name}: found {len(downloads)} PDF(s) on page {index + 1}",
+                            )
+                        for download_index, item in enumerate(downloads):
+                            _check_fetch_control(pause_event, stop_event)
                             filename = re.sub(
                                 r"[^A-Za-z0-9._-]+",
                                 "_",
                                 item["epd_id"] or f"{index}-{download_index}",
                             )
                             pdf_path = pdf_dir / f"{filename}.pdf"
-                            if not pdf_path.exists():
+                            s3_key: str | None = None
+                            try:
                                 if progress_callback:
                                     progress_callback(
                                         min(78, pct + 1),
@@ -222,40 +235,53 @@ def _fetch_live_australasia(
                                     )
                                 pdf_response = client.get(item["url"])
                                 pdf_response.raise_for_status()
-                                pdf_path.write_bytes(pdf_response.content)
-                            if progress_callback:
-                                progress_callback(
-                                    min(82, pct + 2),
-                                    f"{source.name}: parsing PDF "
-                                    f"{download_index + 1}/{len(downloads)}",
-                                )
-                            record, _ = parse_epd_pdf(
-                                pdf_path,
-                                epd_id_hint=item["epd_id"],
-                                product_name_hint=product_name,
-                            )
-                            if record is not None:
-                                records.append(record)
-                                if on_record is not None:
-                                    on_record(record)
+                                pdf_bytes = pdf_response.content
+                                if use_s3:
+                                    s3_key = f"raw/epd-australasia/{filename}.pdf"
+                                    upload_bytes(
+                                        s3_key,
+                                        pdf_bytes,
+                                        content_type="application/pdf",
+                                    )
+                                pdf_path.write_bytes(pdf_bytes)
                                 if progress_callback:
                                     progress_callback(
-                                        min(85, pct + 3),
-                                        f"{source.name}: parsed {len(records)} usable record(s)",
+                                        min(82, pct + 2),
+                                        f"{source.name}: parsing PDF "
+                                        f"{download_index + 1}/{len(downloads)}",
                                     )
-                        except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
-                            failed += 1
-                            logger.warning(
-                                "%s: skipped PDF %s (%s)",
-                                source.name,
-                                item.get("epd_id") or item.get("url"),
-                                exc,
-                            )
-                            continue
-                except (httpx.HTTPError, OSError, ValueError) as exc:
-                    failed += 1
-                    logger.warning("%s: skipped page %s (%s)", source.name, url, exc)
-                    continue
+                                record, _ = parse_epd_pdf(
+                                    pdf_path,
+                                    epd_id_hint=item["epd_id"],
+                                    product_name_hint=product_name,
+                                )
+                                if record is not None:
+                                    records.append(record)
+                                    if on_record is not None:
+                                        on_record(record)
+                                    if progress_callback:
+                                        progress_callback(
+                                            min(85, pct + 3),
+                                            f"{source.name}: parsed {len(records)} usable record(s)",
+                                        )
+                            except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                                failed += 1
+                                logger.warning(
+                                    "%s: skipped PDF %s (%s)",
+                                    source.name,
+                                    item.get("epd_id") or item.get("url"),
+                                    exc,
+                                )
+                                continue
+                            finally:
+                                if pdf_path.exists():
+                                    pdf_path.unlink(missing_ok=True)
+                                if s3_key is not None:
+                                    delete_object(s3_key)
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        failed += 1
+                        logger.warning("%s: skipped page %s (%s)", source.name, url, exc)
+                        continue
     except (httpx.HTTPError, OSError, ValueError) as exc:
         return records, f"{source.name}: {exc}"
 
