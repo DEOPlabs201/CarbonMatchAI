@@ -25,6 +25,13 @@ from carbonmatch.epd.schema import EPDRecord
 from carbonmatch.epd.sources import get_enabled_sources
 from carbonmatch.orchestrate import AssessmentSummary, ManualFactorInput
 from carbonmatch.persistence import SQLiteWorkspaceStore
+from carbonmatch.storage import (
+    build_ifc_storage_key,
+    delete_ifc_object,
+    download_ifc_bytes,
+    s3_enabled,
+    upload_ifc_bytes,
+)
 from carbonmatch.web.openapi import OPENAPI_SPEC, SWAGGER_UI_HTML
 from carbonmatch.web.jobs import (
     deserialize_answer,
@@ -275,6 +282,8 @@ def _format_workspace_payload(
         else None
     )
     ifc_bytes = data.get("ifc_bytes")
+    ifc_storage_key = data.get("ifc_storage_key")
+    ifc_size_bytes = data.get("ifc_size_bytes") or (len(ifc_bytes) if ifc_bytes else 0)
     corpora = store.list_epd_corpora()
     epd_count = corpora[0]["record_count"] if corpora else 0
     pending_reviews = data.get("pending_reviews", {})
@@ -290,8 +299,9 @@ def _format_workspace_payload(
         "workspace_id": workspace_id,
         "name": data.get("name"),
         "ifc_name": data.get("ifc_name"),
-        "ifc_size_bytes": len(ifc_bytes) if ifc_bytes else 0,
-        "has_ifc": bool(ifc_bytes),
+        "ifc_size_bytes": ifc_size_bytes,
+        "ifc_storage_key": ifc_storage_key,
+        "has_ifc": bool(ifc_bytes or ifc_storage_key),
         "epd_count": epd_count,
         "active_run_id": data.get("active_run_id"),
         "run_status": data.get("run_status") or "idle",
@@ -394,8 +404,13 @@ def delete_workspace(workspace_id: str) -> Response | tuple[Response, int]:
     if is_job_running(workspace_id):
         return jsonify({"error": "Cannot delete a workspace while an assessment is running"}), 409
     store = _get_store()
-    if not store.delete_workspace(workspace_id):
+    existing = store.load_workspace(workspace_id)
+    if existing is None:
         return jsonify({"error": "Workspace not found"}), 404
+    storage_key = existing.get("ifc_storage_key")
+    if storage_key:
+        delete_ifc_object(str(storage_key))
+    store.delete_workspace(workspace_id)
     return jsonify({"deleted": True, "workspace_id": workspace_id})
 
 
@@ -420,14 +435,26 @@ def upload_ifc(workspace_id: str) -> Response | tuple[Response, int]:
         )
 
     ifc_hash = hashlib.sha256(ifc_bytes).hexdigest()
+    ifc_size = len(ifc_bytes)
+    storage_key: str | None = None
+    db_ifc_bytes: bytes | None = ifc_bytes
+    if s3_enabled():
+        storage_key = build_ifc_storage_key(workspace_id, ifc_hash, filename)
+        try:
+            upload_ifc_bytes(storage_key, ifc_bytes)
+        except Exception as exc:
+            return jsonify({"error": f"Failed to upload IFC file to S3: {exc}"}), 502
+        db_ifc_bytes = None
     store.save_inputs(
         workspace_id,
         fingerprint=ifc_hash,
         ifc_name=filename,
-        ifc_bytes=ifc_bytes,
+        ifc_bytes=db_ifc_bytes,
         use_uploaded_epd=False,
         epd_name=None,
         epd_bytes=None,
+        ifc_storage_key=storage_key,
+        ifc_size_bytes=ifc_size,
     )
     payload = _format_workspace_payload(store, workspace_id)
     return jsonify(payload)
@@ -441,9 +468,15 @@ def run_workspace_assessment(workspace_id: str) -> Response | tuple[Response, in
         return jsonify({"error": "Workspace not found"}), 404
 
     ifc_bytes = data.get("ifc_bytes")
+    ifc_storage_key = data.get("ifc_storage_key")
     ifc_name = data.get("ifc_name")
-    if not ifc_bytes or not ifc_name:
+    if not ifc_name or (not ifc_bytes and not ifc_storage_key):
         return jsonify({"error": "Upload an IFC file first"}), 400
+    if not ifc_bytes and ifc_storage_key:
+        try:
+            ifc_bytes = download_ifc_bytes(str(ifc_storage_key))
+        except Exception as exc:
+            return jsonify({"error": f"Failed to download IFC file from S3: {exc}"}), 502
 
     answers = {
         k: deserialize_answer(v)

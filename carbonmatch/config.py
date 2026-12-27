@@ -94,6 +94,73 @@ class Config:
         )
     )
 
+    # S3-compatible object storage for uploaded IFC files
+    s3_endpoint_url: str = field(
+        default_factory=lambda: os.getenv("S3_ENDPOINT_URL", "").strip()
+    )
+    s3_region: str = field(
+        default_factory=lambda: os.getenv("S3_REGION", "auto").strip() or "auto"
+    )
+    s3_bucket_name: str = field(
+        default_factory=lambda: os.getenv("S3_BUCKET_NAME", "").strip()
+    )
+    s3_access_key_id: str = field(
+        default_factory=lambda: os.getenv("S3_BUCKET_ACCESS_KEY_ID", "").strip()
+    )
+    s3_secret_access_key: str = field(
+        default_factory=lambda: os.getenv("S3_BUCKET_SECRET_KEY", "").strip()
+    )
+
+    @property
+    def s3_enabled(self) -> bool:
+        return bool(
+            self.s3_endpoint_url
+            and self.s3_bucket_name
+            and self.s3_access_key_id
+            and self.s3_secret_access_key
+        )
+
+    # Cloud MySQL storage (optional; falls back to SQLite when unset)
+    db_url: str = field(
+        default_factory=lambda: (
+            os.getenv("DATABASE_URL")
+            or os.getenv("MYSQL_URL")
+            or os.getenv("MYSQL_PUBLIC_URL")
+            or ""
+        ).strip()
+    )
+    db_host: str = field(
+        default_factory=lambda: (
+            os.getenv("DB_HOST") or os.getenv("MYSQLHOST") or ""
+        ).strip()
+    )
+    db_port: int = field(
+        default_factory=lambda: _env_int(
+            "DB_PORT", _env_int("MYSQLPORT", 3306)
+        )
+    )
+    db_name: str = field(
+        default_factory=lambda: (
+            os.getenv("DB_NAME") or os.getenv("MYSQLDATABASE") or "railway"
+        ).strip()
+    )
+    db_username: str = field(
+        default_factory=lambda: (
+            os.getenv("DB_USERNAME") or os.getenv("MYSQLUSER") or ""
+        ).strip()
+    )
+    db_password: str = field(
+        default_factory=lambda: (
+            os.getenv("DB_PASSWORD") or os.getenv("MYSQLPASSWORD") or ""
+        ).strip()
+    )
+
+    @property
+    def mysql_enabled(self) -> bool:
+        if self.db_url and self.db_url.lower().startswith("mysql"):
+            return True
+        return bool(self.db_host and self.db_username and self.db_password)
+
     def model_for(self, agent_name: str) -> str:
         mapping = {
             "interpret": self.model_interpret,
