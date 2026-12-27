@@ -6,15 +6,16 @@ flow explicit and auditable.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, TypeVar
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
+import httpx
 from pydantic import BaseModel, ValidationError
 
 from carbonmatch.config import cfg
@@ -73,8 +74,49 @@ def validate_response(payload: dict[str, Any], model_cls: type[T]) -> T:
     return model_cls.model_validate(payload)
 
 
+_stream_listener: contextvars.ContextVar[
+    Callable[[str, str, str, str], None] | None
+] = contextvars.ContextVar("carbonmatch_stream_listener", default=None)
+
+
+def set_stream_listener(
+    listener: Callable[[str, str, str, str], None] | None,
+) -> contextvars.Token[Callable[[str, str, str, str], None] | None]:
+    """Register a callback receiving (agent_name, model_id, kind, chunk) stream events."""
+    return _stream_listener.set(listener)
+
+
+def reset_stream_listener(
+    token: contextvars.Token[Callable[[str, str, str, str], None] | None],
+) -> None:
+    """Restore the previous stream listener."""
+    _stream_listener.reset(token)
+
+
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None:
+        with _HTTP_CLIENT_LOCK:
+            if _HTTP_CLIENT is None:
+                _HTTP_CLIENT = httpx.Client(
+                    timeout=60.0,
+                    limits=httpx.Limits(
+                        max_connections=16,
+                        max_keepalive_connections=16,
+                    ),
+                )
+    return _HTTP_CLIENT
+
+
 def _call_claude(
-    system_prompt: str, messages: list[dict[str, Any]], model_id: str
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    model_id: str,
+    on_chunk: Callable[[str, str], None] | None = None,
 ) -> tuple[str, int, int]:
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
@@ -82,32 +124,87 @@ def _call_claude(
             "ANTHROPIC_API_KEY is not configured. Add a rotated key to the local .env file."
         )
 
-    body = json.dumps(
-        {
-            "model": model_id,
-            "max_tokens": 2048,
-            "system": system_prompt,
-            "messages": messages,
-        }
-    ).encode("utf-8")
-    request = Request(
-        "https://api.anthropic.com/v1/messages",
-        data=body,
-        headers={
-            "content-type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-        },
-        method="POST",
-    )
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "max_tokens": 2048,
+        "system": system_prompt,
+        "messages": messages,
+    }
+    if on_chunk is not None:
+        payload["stream"] = True
+
+    headers = {
+        "content-type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    client = _get_http_client()
     try:
-        with urlopen(request, timeout=60) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Claude API request failed ({exc.code}): {detail}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Claude API connection failed: {exc.reason}") from exc
+        if on_chunk is None:
+            response = client.post(
+                "https://api.anthropic.com/v1/messages",
+                json=payload,
+                headers=headers,
+            )
+            response.raise_for_status()
+            result = response.json()
+        else:
+            text_parts: list[str] = []
+            tokens_in = 0
+            tokens_out = 0
+            with client.stream(
+                "POST",
+                "https://api.anthropic.com/v1/messages",
+                json=payload,
+                headers=headers,
+            ) as response:
+                response.raise_for_status()
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    etype = event.get("type")
+                    if etype == "message_start":
+                        usage = event.get("message", {}).get("usage", {})
+                        tokens_in = int(usage.get("input_tokens", tokens_in))
+                    elif etype == "content_block_delta":
+                        delta = event.get("delta", {})
+                        dtype = delta.get("type")
+                        if dtype == "thinking_delta":
+                            chunk = delta.get("thinking", "")
+                            if chunk:
+                                on_chunk("thinking", chunk)
+                        elif dtype == "text_delta":
+                            chunk = delta.get("text", "")
+                            if chunk:
+                                text_parts.append(chunk)
+                                on_chunk("text", chunk)
+                    elif etype == "message_delta":
+                        usage = event.get("usage", {})
+                        tokens_out = int(usage.get("output_tokens", tokens_out))
+                    elif etype == "error":
+                        err = event.get("error", {})
+                        raise RuntimeError(
+                            f"Claude API stream error: {err.get('message', event)}"
+                        )
+            text = "".join(text_parts)
+            if not text:
+                raise RuntimeError("Claude API returned no text content")
+            return text, tokens_in, tokens_out
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text
+        raise RuntimeError(
+            f"Claude API request failed ({exc.response.status_code}): {detail}"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise RuntimeError(f"Claude API connection failed: {exc}") from exc
 
     text = "\n".join(
         block["text"]
@@ -183,10 +280,30 @@ def run_agent(
     tokens_in = 0
     tokens_out = 0
     last_error: Exception | None = None
+    listener = _stream_listener.get()
+    on_chunk = (
+        (lambda kind, chunk: listener(system.name, model_id, kind, chunk))
+        if listener is not None
+        else None
+    )
     for attempt in range(max_calls):
-        text, input_count, output_count = _call_claude(
-            system.prompt + response_instructions, conversation, model_id
-        )
+        if listener is not None:
+            listener(system.name, model_id, "start", "")
+        if on_chunk is not None:
+            text, input_count, output_count = _call_claude(
+                system.prompt + response_instructions,
+                conversation,
+                model_id,
+                on_chunk=on_chunk,
+            )
+        else:
+            text, input_count, output_count = _call_claude(
+                system.prompt + response_instructions,
+                conversation,
+                model_id,
+            )
+        if listener is not None:
+            listener(system.name, model_id, "done", "")
         tokens_in += input_count
         tokens_out += output_count
         try:

@@ -1,18 +1,15 @@
 # CarbonMatchAI
 
-CarbonMatchAI currently provides a command-line IFC import and review stage. It parses IFC data, reports validation results, extracts elements, materials and quantities, and highlights import failure modes. AI suggestions and carbon calculations are not part of this CLI workflow.
+Agentic AI for upfront embodied carbon assessment from IFC BIM models. Supports both a CLI and a Flask web app with interactive Swagger UI docs.
 
-The source specification is [docs/CarbonMatchAI_Technical_Specification_v3.docx](docs/CarbonMatchAI_Technical_Specification_v3.docx).
+Specification: [docs/CarbonMatchAI_Technical_Specification_v3.docx](docs/CarbonMatchAI_Technical_Specification_v3.docx)
 
-## Technology
+## Stack
 
-- Python 3.11+
-- Pydantic 2
-- Pint
-- IfcOpenShell
-- Typer
+- Python 3.11+, Flask 3, Gunicorn
+- IfcOpenShell, Pydantic 2, Pint, HTTPX, Typer
 
-## Repository layout
+## Layout
 
 ```text
 carbonmatch/
@@ -23,138 +20,76 @@ carbonmatch/
   calc/         gwp.py  intervals.py
   audit/        log.py  models.py
   cache/        store.py
-  orchestrate.py
-  config.py
-  cli.py
-tests/
-  unit/
-  agents/
-  e2e/
-  fixtures/
-data/           generated locally and excluded from version control
-scripts/
-docs/
+  web/          routes.py  jobs.py  openapi.py  templates/  static/
+  orchestrate.py  persistence.py  config.py  cli.py  gui.py
+scripts/        EPD fetch/build utilities
+tests/          unit/  agents/  e2e/  fixtures/
+docs/           spec and versioned prompts
+data/           local SQLite DB, indexes, reports (gitignored)
 ```
 
-The `/data/` directory is ignored because it contains generated databases, reports, indexes, and runtime artifacts.
+## Setup
 
-## Installation
-
-Create a virtual environment and install the declared dependencies:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-For development and tests:
+Copy `.env.example` to `.env` and set `ANTHROPIC_API_KEY`.
 
-```bash
-.venv/bin/python -m pip install -r requirements-dev.txt
+## Run the Web App
+
+```powershell
+.\.venv\Scripts\python.exe -m carbonmatch.gui
 ```
 
-Verify the installation:
+- Web UI: `http://127.0.0.1:5000`
+- Swagger UI: `http://127.0.0.1:5000/api/docs`
+- OpenAPI JSON: `http://127.0.0.1:5000/api/openapi.json`
+- Production server: `gunicorn carbonmatch.gui:app`
 
-```bash
-.venv/bin/python -m pip check
-.venv/bin/python - <<'PY'
-import ifcopenshell
-print(ifcopenshell.version)
-PY
+Assessments reuse the latest EPD corpus stored in SQLite (`data/carbonmatch.db`). Live EPD fetching runs only when triggered manually via `POST /api/epds/refresh/start` in the background.
+
+## API Overview
+
+| Group | Endpoints |
+| --- | --- |
+| **Workspaces** | `GET/POST /api/workspaces`, `GET/PATCH/DELETE /api/workspaces/<id>`, `POST /api/workspaces/<id>/ifc` |
+| **Assessment** | `POST /api/workspaces/<id>/assess` (`/pause`, `/resume`, `/stop`), `GET /api/workspaces/<id>/status` |
+| **Reviews** | `GET /api/workspaces/<id>/reviews?unsaved_first=true&unsaved_only=false`, `POST /api/workspaces/<id>/reviews` |
+| **EPDs** | `GET/POST /api/epds`, `PATCH/PUT/DELETE /api/epds/<epd_id>` |
+| **EPD Refresh** | `POST /api/epds/refresh/start` (`/pause`, `/resume`, `/stop`), `GET /api/epds/loading` |
+| **Exports & History** | `GET /api/workspaces/<id>/runs`, `GET /api/workspaces/<id>/runs/<run_id>`, `GET /api/workspaces/<id>/export/json`, `GET /api/workspaces/<id>/export/csv` |
+
+## CLI
+
+```powershell
+# IFC import & review only (no AI calls)
+.\.venv\Scripts\python.exe -m carbonmatch.cli tests\fixtures\sydney_office_sample.ifc -o data\sample_report.json
+
+# Full assessment with agents & interactive review
+.\.venv\Scripts\python.exe -m carbonmatch.cli analyze tests\fixtures\sydney_office_sample.ifc --debug -o data\assessment_report.json
+
+# Manually refresh local EPD index
+.\.venv\Scripts\python.exe scripts\refresh_epds.py
 ```
-
-## Run IFC import and review
-
-Parse the included Australian office fixture:
-
-```bash
-.venv/bin/python -m carbonmatch.cli \
-  tests/fixtures/sydney_office_sample.ifc \
-  --out data/sample_report.json
-```
-
-The terminal shows the IFC validation ladder, element counts by class, import failure-mode counts, excluded entities, and material portions with their quantity sources and warnings. Use `--out` to save the complete IFC import report as JSON. This command does not create an audit database or calculate GWP.
-
-## Run a CLI assessment
-
-The assessment command enables Claude-backed interpretation and analogue selection.
-Before using it, revoke the API key shared in chat and create a replacement. Copy
-`.env.example` to `.env`, then set the replacement as `ANTHROPIC_API_KEY`. The local
-`.env` file is excluded from Git; it is not encrypted, so protect the file and machine.
-
-```bash
-python -m carbonmatch.cli analyze \
-  tests/fixtures/sydney_office_sample.ifc \
-  --out data/assessment_report.json \
-  --debug
-```
-
-Declared materials go through deterministic EPD admissibility checks. Missing or
-generic material evidence is sent to Claude for interpretation; analogue EPD
-selection runs only when no admissible exact-class EPD exists. Claude receives
-IFC evidence and candidate EPD metadata, but not EPD GWP values. Factor derivation,
-confidence intervals, and element calculations remain deterministic. Low-confidence
-or unresolved portions are flagged for technical review.
-Use `--debug` to print the ordered audit trace, including why each agent or rule
-ran, the decision returned, model and prompt identifiers, token usage, and cache
-status. Raw prompts and API keys are never printed.
 
 ## Configuration
 
-The import command reads `CARBONMATCH_MAX_IFC_MB` to set the maximum accepted input size.
-The assessment command also reads model and confidence settings from the environment.
-
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CARBONMATCH_MAX_IFC_MB` | `500` | Maximum accepted IFC file size |
-| `ANTHROPIC_API_KEY` | unset | Required for `analyze`; load from local `.env` |
+| `ANTHROPIC_API_KEY` | unset | Required for AI interpretation/inference |
+| `CARBONMATCH_DB_PATH` | `data/carbonmatch.db` | SQLite database location |
+| `CARBONMATCH_MAX_IFC_MB` | `500` | Max IFC upload size |
 | `CARBONMATCH_MODEL_INTERPRET` | `claude-haiku-5-5` | Material interpretation model |
 | `CARBONMATCH_MODEL_INFER` | `claude-opus-5-5` | Analogue selection model |
-| `CARBONMATCH_INTERPRET_CONFIDENCE` | `0.65` | Minimum material interpretation confidence |
-| `CARBONMATCH_CONFIDENCE_THRESHOLD` | `0.70` | Minimum factor estimation confidence |
+| `CARBONMATCH_INTERPRET_CONFIDENCE` | `0.65` | Min interpretation confidence |
+| `CARBONMATCH_CONFIDENCE_THRESHOLD` | `0.70` | Min estimation confidence |
 
-## Testing
+## Tests & Lint
 
-Run the complete suite:
-
-```bash
-.venv/bin/python -m pytest -v
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m ruff check carbonmatch tests scripts
 ```
-
-Run coverage:
-
-```bash
-.venv/bin/python -m pytest --cov=carbonmatch --cov-report=term-missing
-```
-
-Run lint:
-
-```bash
-.venv/bin/ruff check carbonmatch tests scripts
-```
-
-The test layout separates:
-
-- `tests/unit/` for deterministic rules and calculations.
-- `tests/agents/` for fixture-driven agent behavior.
-- `tests/e2e/` for whole-model assessments.
-- `tests/fixtures/` for the IFC, EPD, and NABERS test data.
-
-## Scripts and generated data
-
-Data fetch/build utilities are under `scripts/`:
-
-- `scripts/fetch_epd_australasia.py`
-- `scripts/fetch_ec3.py`
-- `scripts/build_index.py`
-
-Generated indexes, reports, SQLite databases, virtual environments, caches, and other runtime artifacts belong outside version control and under the ignored `/data/` directory.
-
-## Implementation status
-
-The CLI provides both IFC-only import/review (`assess`) and agent-assisted assessment
-(`analyze`). Assessment reports include material decisions, deterministic factor
-calculations, audit records, cache statistics, and review flags.
-
-If a real IFC contains constructs unsupported by the custom fixtures/parser, intake may fall back to warnings or unresolved quantities rather than inventing values. Technical review should be used for unresolved and low-confidence material portions.
