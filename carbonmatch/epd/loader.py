@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
-import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import httpx
 
 from carbonmatch.config import cfg
+
+logger = logging.getLogger(__name__)
 from scripts.fetch_epd_australasia import (
     extract_downloads_from_product_html,
     extract_product_links_from_search_html,
@@ -29,6 +32,24 @@ from .sources import EPDSource, get_enabled_sources
 
 class LiveEPDFetchError(RuntimeError):
     """Raised when no enabled live EPD source returns usable records."""
+
+
+class EPDFetchStopped(Exception):
+    """Raised cooperatively when live EPD fetching is stopped by the user."""
+
+
+def _check_fetch_control(
+    pause_event: threading.Event | None,
+    stop_event: threading.Event | None,
+) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise EPDFetchStopped("Live EPD loading stopped by user")
+    while pause_event is not None and not pause_event.is_set():
+        if stop_event is not None and stop_event.is_set():
+            raise EPDFetchStopped("Live EPD loading stopped by user")
+        pause_event.wait(0.1)
+    if stop_event is not None and stop_event.is_set():
+        raise EPDFetchStopped("Live EPD loading stopped by user")
 
 
 AUSTRALASIA_HEADERS = {
@@ -58,10 +79,16 @@ def load_epd_corpus(path: Path | None = None) -> list[EPDRecord]:
 def _fetch_live_oekobaudat(
     source: EPDSource,
     name: str,
-    limit: int,
+    limit: int | None,
     progress_callback: Callable[[int, str], None] | None = None,
+    on_record: Callable[[EPDRecord], None] | None = None,
+    pause_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[EPDRecord], str | None]:
     records: list[EPDRecord] = []
+    cache_dir = cfg.db_path.parent / "raw" / "oekobaudat" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    failed = 0
     try:
         with httpx.Client(timeout=30.0, follow_redirects=True) as client:
             if progress_callback:
@@ -74,6 +101,7 @@ def _fetch_live_oekobaudat(
                 )
             total = max(1, len(summaries))
             for index, summary in enumerate(summaries, start=1):
+                _check_fetch_control(pause_event, stop_event)
                 process_uuid = str(summary.get("uuid") or "")
                 if not process_uuid:
                     continue
@@ -87,7 +115,7 @@ def _fetch_live_oekobaudat(
                     detail = fetch_detail(
                         client,
                         process_uuid,
-                        cache_dir=None,
+                        cache_dir=cache_dir,
                         delay_s=0.0,
                     )
                     record = parse_oekobaudat_record(
@@ -97,16 +125,22 @@ def _fetch_live_oekobaudat(
                     )
                     if record is not None:
                         records.append(record)
+                        if on_record is not None:
+                            on_record(record)
                         if progress_callback:
                             progress_callback(
                                 pct,
                                 f"{source.name}: parsed {len(records)} usable record(s)",
                             )
-                except (httpx.HTTPError, ValueError, KeyError, OSError):
+                except (httpx.HTTPError, ValueError, KeyError, OSError) as exc:
+                    failed += 1
+                    logger.warning("%s: skipped process %s (%s)", source.name, process_uuid, exc)
                     continue
     except (httpx.HTTPError, OSError, ValueError) as exc:
         return records, f"{source.name}: {exc}"
 
+    if failed:
+        logger.warning("%s: skipped %d process(es) due to fetch/parse errors", source.name, failed)
     if not records:
         return records, f"{source.name}: no usable records"
     return records, None
@@ -114,57 +148,72 @@ def _fetch_live_oekobaudat(
 
 def _fetch_live_australasia(
     source: EPDSource,
-    limit: int,
+    limit: int | None,
     progress_callback: Callable[[int, str], None] | None = None,
+    on_record: Callable[[EPDRecord], None] | None = None,
+    pause_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[EPDRecord], str | None]:
     records: list[EPDRecord] = []
     search_url = f"{source.base_url.rstrip('/')}/epd-search/"
+    pdf_dir = cfg.db_path.parent / "raw" / "epd-australasia" / "pdfs"
+    pdf_dir.mkdir(parents=True, exist_ok=True)
+    failed = 0
     try:
-        with tempfile.TemporaryDirectory(prefix="carbonmatch-australasia-") as directory:
-            pdf_dir = Path(directory)
-            with httpx.Client(
-                timeout=30.0,
-                follow_redirects=True,
-                headers=AUSTRALASIA_HEADERS,
-            ) as client:
-                if progress_callback:
-                    progress_callback(20, f"{source.name}: requesting search page...")
-                response = client.get(search_url)
-                response.raise_for_status()
-                product_urls = extract_product_links_from_search_html(
-                    response.text,
-                    base_url=search_url,
-                )[:limit]
-                if progress_callback:
-                    progress_callback(
-                        30,
-                        f"{source.name}: discovered {len(product_urls)} EPD pages",
-                    )
+        with httpx.Client(
+            timeout=30.0,
+            follow_redirects=True,
+            headers=AUSTRALASIA_HEADERS,
+        ) as client:
+            if progress_callback:
+                progress_callback(20, f"{source.name}: requesting search page...")
+            response = client.get(search_url)
+            response.raise_for_status()
+            product_urls = extract_product_links_from_search_html(
+                response.text,
+                base_url=search_url,
+            )
+            if limit is not None:
+                product_urls = product_urls[:limit]
+            if progress_callback:
+                progress_callback(
+                    30,
+                    f"{source.name}: discovered {len(product_urls)} EPD pages",
+                )
 
-                for index, url in enumerate(product_urls):
-                    try:
-                        if progress_callback:
-                            pct = 30 + int((index + 1) * 45 / max(1, len(product_urls)))
-                            progress_callback(
-                                pct,
-                                f"{source.name}: loading EPD page {index + 1}/{len(product_urls)}",
-                            )
-                        product_response = client.get(url)
-                        product_response.raise_for_status()
-                        product_name = extract_product_name_from_html(
-                            product_response.text
+            for index, url in enumerate(product_urls):
+                _check_fetch_control(pause_event, stop_event)
+                try:
+                    if progress_callback:
+                        pct = 30 + int((index + 1) * 45 / max(1, len(product_urls)))
+                        progress_callback(
+                            pct,
+                            f"{source.name}: loading EPD page {index + 1}/{len(product_urls)}",
                         )
-                        downloads = extract_downloads_from_product_html(
-                            product_response.text,
-                            base_url=url,
+                    product_response = client.get(url)
+                    product_response.raise_for_status()
+                    product_name = extract_product_name_from_html(
+                        product_response.text
+                    )
+                    downloads = extract_downloads_from_product_html(
+                        product_response.text,
+                        base_url=url,
+                    )
+                    if progress_callback:
+                        progress_callback(
+                            pct,
+                            f"{source.name}: found {len(downloads)} PDF(s) on page {index + 1}",
                         )
-                        if progress_callback:
-                            progress_callback(
-                                pct,
-                                f"{source.name}: found {len(downloads)} PDF(s) on page {index + 1}",
+                    for download_index, item in enumerate(downloads):
+                        _check_fetch_control(pause_event, stop_event)
+                        try:
+                            filename = re.sub(
+                                r"[^A-Za-z0-9._-]+",
+                                "_",
+                                item["epd_id"] or f"{index}-{download_index}",
                             )
-                        for download_index, item in enumerate(downloads):
-                            try:
+                            pdf_path = pdf_dir / f"{filename}.pdf"
+                            if not pdf_path.exists():
                                 if progress_callback:
                                     progress_callback(
                                         min(78, pct + 1),
@@ -173,38 +222,45 @@ def _fetch_live_australasia(
                                     )
                                 pdf_response = client.get(item["url"])
                                 pdf_response.raise_for_status()
-                                filename = re.sub(
-                                    r"[^A-Za-z0-9._-]+",
-                                    "_",
-                                    item["epd_id"] or f"{index}-{download_index}",
-                                )
-                                pdf_path = pdf_dir / f"{filename}.pdf"
                                 pdf_path.write_bytes(pdf_response.content)
+                            if progress_callback:
+                                progress_callback(
+                                    min(82, pct + 2),
+                                    f"{source.name}: parsing PDF "
+                                    f"{download_index + 1}/{len(downloads)}",
+                                )
+                            record, _ = parse_epd_pdf(
+                                pdf_path,
+                                epd_id_hint=item["epd_id"],
+                                product_name_hint=product_name,
+                            )
+                            if record is not None:
+                                records.append(record)
+                                if on_record is not None:
+                                    on_record(record)
                                 if progress_callback:
                                     progress_callback(
-                                        min(82, pct + 2),
-                                        f"{source.name}: parsing PDF "
-                                        f"{download_index + 1}/{len(downloads)}",
+                                        min(85, pct + 3),
+                                        f"{source.name}: parsed {len(records)} usable record(s)",
                                     )
-                                record, _ = parse_epd_pdf(
-                                    pdf_path,
-                                    epd_id_hint=item["epd_id"],
-                                    product_name_hint=product_name,
-                                )
-                                if record is not None:
-                                    records.append(record)
-                                    if progress_callback:
-                                        progress_callback(
-                                            min(85, pct + 3),
-                                            f"{source.name}: parsed {len(records)} usable record(s)",
-                                        )
-                            except (httpx.HTTPError, OSError, ValueError, RuntimeError):
-                                continue
-                    except (httpx.HTTPError, OSError, ValueError):
-                        continue
+                        except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                            failed += 1
+                            logger.warning(
+                                "%s: skipped PDF %s (%s)",
+                                source.name,
+                                item.get("epd_id") or item.get("url"),
+                                exc,
+                            )
+                            continue
+                except (httpx.HTTPError, OSError, ValueError) as exc:
+                    failed += 1
+                    logger.warning("%s: skipped page %s (%s)", source.name, url, exc)
+                    continue
     except (httpx.HTTPError, OSError, ValueError) as exc:
         return records, f"{source.name}: {exc}"
 
+    if failed:
+        logger.warning("%s: skipped %d page(s)/PDF(s) due to fetch/parse errors", source.name, failed)
     if not records:
         return records, f"{source.name}: no usable records"
     return records, None
@@ -213,10 +269,13 @@ def _fetch_live_australasia(
 def fetch_live_epd_corpus(
     *,
     sources: Iterable[EPDSource] | None = None,
-    name: str = "Transportbeton",
-    limit: int = 25,
-    australasia_limit: int = 10,
+    name: str = "",
+    limit: int | None = None,
+    australasia_limit: int | None = None,
     progress_callback: Callable[[int, str], None] | None = None,
+    on_record: Callable[[EPDRecord], None] | None = None,
+    pause_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> list[EPDRecord]:
     """Fetch live records from the enabled sources in sources.py."""
     enabled_sources = (
@@ -229,6 +288,7 @@ def fetch_live_epd_corpus(
 
     total_sources = max(1, len(enabled_sources))
     for source_index, source in enumerate(enabled_sources, start=1):
+        _check_fetch_control(pause_event, stop_event)
         source_start = 15 + int((source_index - 1) * 75 / total_sources)
         source_end = 15 + int(source_index * 75 / total_sources)
 
@@ -256,12 +316,18 @@ def fetch_live_epd_corpus(
                 name,
                 limit,
                 report_source_progress,
+                on_record=on_record,
+                pause_event=pause_event,
+                stop_event=stop_event,
             )
         elif source.name == "epd-australasia":
             source_records, error = _fetch_live_australasia(
                 source,
                 australasia_limit,
                 report_source_progress,
+                on_record=on_record,
+                pause_event=pause_event,
+                stop_event=stop_event,
             )
         else:
             continue

@@ -50,11 +50,14 @@ def test_interpret_agent_sends_ifc_evidence_and_returns_typed_decision(monkeypat
 
     def fake_run_agent(system, messages, tools, tool_fns, response_model):
         assert system.name == "interpret"
-        assert json.loads(messages[0]["content"])["object_type"] == "masonry"
+        payload = json.loads(messages[0]["content"])
+        assert payload["object_type"] == "masonry"
+        assert payload["declared_material"] == "clay brick"
+        assert payload["material_basis"] == "single"
         return AgentRunResult(expected, "test-model", system.prompt_version, [], 10, 4)
 
     monkeypatch.setattr("carbonmatch.agents.interpret.run_agent", fake_run_agent)
-    result = interpret_element(_record())
+    result = interpret_element(_record(material="clay brick"))
 
     assert result.decision == expected
 

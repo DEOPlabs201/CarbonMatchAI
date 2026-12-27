@@ -11,33 +11,252 @@ from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, Response, jsonify, render_template, request
+from pydantic import ValidationError
 
 from carbonmatch.config import cfg
-from carbonmatch.epd.loader import LiveEPDFetchError, fetch_live_epd_corpus
+from carbonmatch.epd.loader import (
+    EPDFetchStopped,
+    LiveEPDFetchError,
+    fetch_live_epd_corpus,
+    load_epd_corpus,
+    resolve_epd_corpus_path,
+)
+from carbonmatch.epd.schema import EPDRecord
+from carbonmatch.epd.sources import get_enabled_sources
 from carbonmatch.orchestrate import AssessmentSummary, ManualFactorInput
 from carbonmatch.persistence import SQLiteWorkspaceStore
+from carbonmatch.web.openapi import OPENAPI_SPEC, SWAGGER_UI_HTML
 from carbonmatch.web.jobs import (
     deserialize_answer,
     get_job,
     is_job_running,
+    pause_assessment_job,
+    resume_assessment_job,
     serialize_answer,
     start_assessment_job,
+    stop_assessment_job,
 )
 
 web_bp = Blueprint("web", __name__)
 EPD_LOADING_STATUS_LOCK = threading.Lock()
+EPD_PAUSE_EVENT = threading.Event()
+EPD_PAUSE_EVENT.set()
+EPD_STOP_EVENT = threading.Event()
+EPD_LOADER_THREAD: threading.Thread | None = None
 EPD_LOADING_STATUS: dict[str, object] = {
+    "status": "idle",
     "active": False,
+    "is_running": False,
+    "is_paused": False,
     "pct": 0,
     "text": "",
+    "count": 0,
+    "source": "",
+    "selected_hash": "live",
+    "error": None,
 }
 
 
-def _set_epd_loading_status(active: bool, pct: int, text: str) -> None:
+def _set_epd_loading_status(
+    active: bool,
+    pct: int,
+    text: str,
+    *,
+    status: str | None = None,
+    count: int | None = None,
+    source: str | None = None,
+    selected_hash: str | None = None,
+    error: str | None = None,
+) -> None:
     with EPD_LOADING_STATUS_LOCK:
+        next_status = status if status is not None else ("running" if active else "idle")
         EPD_LOADING_STATUS.update(
-            {"active": active, "pct": pct, "text": text}
+            {
+                "status": next_status,
+                "active": active,
+                "is_running": next_status == "running",
+                "is_paused": next_status == "paused",
+                "pct": pct,
+                "text": text,
+                "error": error,
+            }
         )
+        if count is not None:
+            EPD_LOADING_STATUS["count"] = count
+        if source is not None:
+            EPD_LOADING_STATUS["source"] = source
+        if selected_hash is not None:
+            EPD_LOADING_STATUS["selected_hash"] = selected_hash
+
+
+def _get_epd_loading_snapshot() -> dict[str, object]:
+    with EPD_LOADING_STATUS_LOCK:
+        return dict(EPD_LOADING_STATUS)
+
+
+def _start_epd_refresh_job(store: SQLiteWorkspaceStore, ws_id: str) -> tuple[dict[str, object], int]:
+    global EPD_LOADER_THREAD
+    with EPD_LOADING_STATUS_LOCK:
+        cur_status = str(EPD_LOADING_STATUS.get("status", "idle"))
+        if cur_status == "paused":
+            EPD_PAUSE_EVENT.set()
+            EPD_LOADING_STATUS.update(
+                {
+                    "status": "running",
+                    "active": True,
+                    "is_running": True,
+                    "is_paused": False,
+                    "text": "Resuming live EPD loading...",
+                }
+            )
+            return dict(EPD_LOADING_STATUS), 200
+        if cur_status == "running" and EPD_LOADER_THREAD is not None and EPD_LOADER_THREAD.is_alive():
+            return {"error": "Live EPD loading is already running", **dict(EPD_LOADING_STATUS)}, 409
+
+        EPD_STOP_EVENT.clear()
+        EPD_PAUSE_EVENT.set()
+
+    selected_hash = "live"
+    source_labels = {
+        "epd-australasia": "EPD Australasia",
+        "oekobaudat": "ÖKOBAUDAT",
+        "ec3": "EC3",
+    }
+    enabled_names = [source_labels.get(s.name, s.name) for s in get_enabled_sources()]
+    source_label = f"Live {' + '.join(enabled_names)}" if enabled_names else "Live EPD"
+    db_path = cfg.db_path
+    _set_epd_loading_status(
+        True,
+        5,
+        "Connecting to live EPD sources...",
+        status="running",
+        count=0,
+        source=source_label,
+        selected_hash=selected_hash,
+        error=None,
+    )
+
+    def _worker() -> None:
+        worker_store = SQLiteWorkspaceStore(db_path)
+        loaded_count = 0
+
+        def _on_record(rec: EPDRecord) -> None:
+            nonlocal loaded_count
+            worker_store.save_epd_record(
+                rec.model_dump(mode="json"),
+                corpus_hash=selected_hash,
+                source_name=source_label,
+                workspace_id=ws_id,
+            )
+            loaded_count += 1
+            with EPD_LOADING_STATUS_LOCK:
+                EPD_LOADING_STATUS["count"] = loaded_count
+
+        def _on_progress(pct: int, text: str) -> None:
+            with EPD_LOADING_STATUS_LOCK:
+                if EPD_LOADING_STATUS.get("status") == "paused":
+                    EPD_LOADING_STATUS["pct"] = pct
+                    return
+                EPD_LOADING_STATUS.update(
+                    {
+                        "pct": pct,
+                        "text": text,
+                        "active": True,
+                        "is_running": True,
+                        "status": "running",
+                    }
+                )
+
+        try:
+            epds = fetch_live_epd_corpus(
+                progress_callback=_on_progress,
+                on_record=_on_record,
+                pause_event=EPD_PAUSE_EVENT,
+                stop_event=EPD_STOP_EVENT,
+            )
+            _set_epd_loading_status(
+                False,
+                100,
+                "Live EPD loading complete",
+                status="completed",
+                count=len(epds),
+                source=source_label,
+                selected_hash=selected_hash,
+                error=None,
+            )
+        except EPDFetchStopped:
+            _set_epd_loading_status(
+                False,
+                int(_get_epd_loading_snapshot().get("pct", 0)),
+                "Live EPD loading stopped",
+                status="stopped",
+                count=loaded_count,
+                source=source_label,
+                selected_hash=selected_hash,
+                error=None,
+            )
+        except LiveEPDFetchError as exc:
+            _set_epd_loading_status(
+                False,
+                100,
+                f"EPD loading failed: {exc}",
+                status="error",
+                count=loaded_count,
+                source=source_label,
+                selected_hash=selected_hash,
+                error=str(exc),
+            )
+        except Exception as exc:
+            _set_epd_loading_status(
+                False,
+                int(_get_epd_loading_snapshot().get("pct", 0)),
+                f"EPD loading error: {exc}",
+                status="error",
+                count=loaded_count,
+                source=source_label,
+                selected_hash=selected_hash,
+                error=str(exc),
+            )
+
+    EPD_LOADER_THREAD = threading.Thread(target=_worker, daemon=True)
+    EPD_LOADER_THREAD.start()
+    return _get_epd_loading_snapshot(), 202
+
+
+def _build_review_queue(
+    pending_reviews: dict[str, dict[str, Any]],
+    review_answers: dict[str, dict[str, Any]],
+    *,
+    unsaved_first: bool = True,
+    unsaved_only: bool = False,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for key, req in pending_reviews.items():
+        saved = key in review_answers
+        if unsaved_only and saved:
+            continue
+        items.append(
+            {
+                "key": key,
+                "saved": saved,
+                "answer": review_answers.get(key),
+                **req,
+            }
+        )
+    if unsaved_first:
+        items.sort(key=lambda item: (item["saved"], item["key"]))
+    return items
+
+
+def _resolve_target_corpus_hash(
+    store: SQLiteWorkspaceStore, requested_hash: str | None
+) -> str:
+    if requested_hash and requested_hash.strip():
+        return requested_hash.strip()
+    corpora = store.list_epd_corpora()
+    if corpora:
+        return str(corpora[0]["corpus_hash"])
+    return "live"
 
 
 def _get_store() -> SQLiteWorkspaceStore:
@@ -58,8 +277,18 @@ def _format_workspace_payload(
     ifc_bytes = data.get("ifc_bytes")
     corpora = store.list_epd_corpora()
     epd_count = corpora[0]["record_count"] if corpora else 0
+    pending_reviews = data.get("pending_reviews", {})
+    review_answers = data.get("review_answers", {})
+    review_queue = _build_review_queue(
+        pending_reviews,
+        review_answers,
+        unsaved_first=True,
+        unsaved_only=False,
+    )
+    unsaved_review_count = sum(1 for item in review_queue if not item["saved"])
     return {
         "workspace_id": workspace_id,
+        "name": data.get("name"),
         "ifc_name": data.get("ifc_name"),
         "ifc_size_bytes": len(ifc_bytes) if ifc_bytes else 0,
         "has_ifc": bool(ifc_bytes),
@@ -67,11 +296,21 @@ def _format_workspace_payload(
         "active_run_id": data.get("active_run_id"),
         "run_status": data.get("run_status") or "idle",
         "last_error": data.get("error_text"),
-        "pending_reviews": data.get("pending_reviews", {}),
-        "review_answers": data.get("review_answers", {}),
+        "pending_reviews": pending_reviews,
+        "review_answers": review_answers,
+        "review_queue": review_queue,
+        "unsaved_review_count": unsaved_review_count,
         "approved_proxy_targets": sorted(data.get("approved_proxy_targets", set())),
         "proxy_review_targets": _compute_proxy_targets(
             summary, data.get("approved_proxy_targets", set())
+        ),
+        "validation_summary": summary.validation_summary if summary else {},
+        "passed_validations": summary.passed_validations if summary else [],
+        "failure_modes": summary.failure_modes if summary else {},
+        "resolved_material_count": summary.resolved_material_count if summary else 0,
+        "unresolved_material_count": summary.unresolved_material_count if summary else 0,
+        "material_resolution_summary": (
+            summary.material_resolution_summary if summary else {}
         ),
         "events": data.get("events", []),
         "summary": summary.model_dump(mode="json") if summary else None,
@@ -96,6 +335,16 @@ def _compute_proxy_targets(
 @web_bp.get("/")
 def index() -> str:
     return render_template("index.html", max_ifc_mb=cfg.max_ifc_size_mb)
+
+
+@web_bp.get("/api/openapi.json")
+def openapi_spec() -> Response:
+    return jsonify(OPENAPI_SPEC)
+
+
+@web_bp.get("/api/docs")
+def swagger_ui() -> Response:
+    return Response(SWAGGER_UI_HTML, mimetype="text/html")
 
 
 @web_bp.get("/api/workspaces")
@@ -125,6 +374,29 @@ def get_workspace(workspace_id: str) -> Response | tuple[Response, int]:
     if payload is None:
         return jsonify({"error": "Workspace not found"}), 404
     return jsonify(payload)
+
+
+@web_bp.patch("/api/workspaces/<workspace_id>")
+def rename_workspace(workspace_id: str) -> Response | tuple[Response, int]:
+    store = _get_store()
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name", "")).strip()
+    if not name:
+        return jsonify({"error": "Workspace name is required"}), 400
+    if not store.rename_workspace(workspace_id, name):
+        return jsonify({"error": "Workspace not found"}), 404
+    payload = _format_workspace_payload(store, workspace_id)
+    return jsonify(payload)
+
+
+@web_bp.delete("/api/workspaces/<workspace_id>")
+def delete_workspace(workspace_id: str) -> Response | tuple[Response, int]:
+    if is_job_running(workspace_id):
+        return jsonify({"error": "Cannot delete a workspace while an assessment is running"}), 409
+    store = _get_store()
+    if not store.delete_workspace(workspace_id):
+        return jsonify({"error": "Workspace not found"}), 404
+    return jsonify({"deleted": True, "workspace_id": workspace_id})
 
 
 @web_bp.post("/api/workspaces/<workspace_id>/ifc")
@@ -191,6 +463,30 @@ def run_workspace_assessment(workspace_id: str) -> Response | tuple[Response, in
     return jsonify({"run_id": run_id, "status": "running"}), 202
 
 
+@web_bp.post("/api/workspaces/<workspace_id>/assess/pause")
+def pause_workspace_assessment(workspace_id: str) -> Response | tuple[Response, int]:
+    ok, err = pause_assessment_job(workspace_id)
+    if not ok:
+        return jsonify({"error": err}), 409
+    return jsonify({"workspace_id": workspace_id, "status": "paused"})
+
+
+@web_bp.post("/api/workspaces/<workspace_id>/assess/resume")
+def resume_workspace_assessment(workspace_id: str) -> Response | tuple[Response, int]:
+    ok, err = resume_assessment_job(workspace_id)
+    if not ok:
+        return jsonify({"error": err}), 409
+    return jsonify({"workspace_id": workspace_id, "status": "running"})
+
+
+@web_bp.post("/api/workspaces/<workspace_id>/assess/stop")
+def stop_workspace_assessment(workspace_id: str) -> Response | tuple[Response, int]:
+    ok, err = stop_assessment_job(workspace_id)
+    if not ok:
+        return jsonify({"error": err}), 409
+    return jsonify({"workspace_id": workspace_id, "status": "stopped"})
+
+
 @web_bp.get("/api/workspaces/<workspace_id>/status")
 def get_assessment_status(workspace_id: str) -> Response | tuple[Response, int]:
     job = get_job(workspace_id)
@@ -199,6 +495,9 @@ def get_assessment_status(workspace_id: str) -> Response | tuple[Response, int]:
             return jsonify(
                 {
                     "status": job.status,
+                    "is_running": job.status == "running",
+                    "is_paused": job.status == "paused",
+                    "is_stopped": job.status == "stopped",
                     "run_id": job.run_id,
                     "pct": round(job.pct * 100, 1),
                     "progress_text": job.progress_text,
@@ -215,11 +514,15 @@ def get_assessment_status(workspace_id: str) -> Response | tuple[Response, int]:
     data = store.load_workspace(workspace_id)
     if data is None:
         return jsonify({"error": "Workspace not found"}), 404
+    run_status = data.get("run_status") or "idle"
     return jsonify(
         {
-            "status": data.get("run_status") or "idle",
+            "status": run_status,
+            "is_running": False,
+            "is_paused": False,
+            "is_stopped": run_status == "stopped",
             "run_id": data.get("active_run_id"),
-            "pct": 100.0 if data.get("run_status") == "completed" else 0.0,
+            "pct": 100.0 if run_status == "completed" else 0.0,
             "progress_text": "",
             "events": data.get("events", []),
             "active_agent": "",
@@ -228,6 +531,34 @@ def get_assessment_status(workspace_id: str) -> Response | tuple[Response, int]:
             "thinking_text": "",
             "stream_text": "",
             "error": data.get("error_text"),
+        }
+    )
+
+
+@web_bp.get("/api/workspaces/<workspace_id>/reviews")
+def list_workspace_reviews(workspace_id: str) -> Response | tuple[Response, int]:
+    store = _get_store()
+    data = store.load_workspace(workspace_id)
+    if data is None:
+        return jsonify({"error": "Workspace not found"}), 404
+    unsaved_first = request.args.get("unsaved_first", "true").lower() not in ("false", "0", "no")
+    unsaved_only = request.args.get("unsaved_only", "false").lower() in ("true", "1", "yes")
+    pending = data.get("pending_reviews", {})
+    answers = data.get("review_answers", {})
+    queue = _build_review_queue(
+        pending,
+        answers,
+        unsaved_first=unsaved_first,
+        unsaved_only=unsaved_only,
+    )
+    all_items = _build_review_queue(pending, answers, unsaved_first=True, unsaved_only=False)
+    unsaved_count = sum(1 for item in all_items if not item["saved"])
+    return jsonify(
+        {
+            "review_queue": queue,
+            "total": len(all_items),
+            "unsaved_count": unsaved_count,
+            "saved_count": len(all_items) - unsaved_count,
         }
     )
 
@@ -354,31 +685,19 @@ def export_csv(workspace_id: str) -> Response | tuple[Response, int]:
 @web_bp.get("/api/epds")
 def list_epds() -> Response:
     store = _get_store()
-    _set_epd_loading_status(True, 5, "Connecting to live EPD sources...")
-    try:
-        epds = fetch_live_epd_corpus(
-            progress_callback=lambda pct, text: _set_epd_loading_status(
-                True,
-                pct,
-                text,
-            )
-        )
-    except LiveEPDFetchError as exc:
-        _set_epd_loading_status(False, 100, f"EPD loading failed: {exc}")
-        return jsonify({"error": str(exc)}), 502
-
-    records = [epd.model_dump(mode="json") for epd in epds]
-    ws_list = store.list_workspaces()
-    ws_id = ws_list[0]["workspace_id"] if ws_list else uuid.uuid4().hex
-    if not ws_list:
-        store.create_workspace(ws_id)
-    selected_hash = store.save_epd_corpus(
-        ws_id,
-        source_name="Live ÖKOBAUDAT + EPD Australasia",
-        records=records,
-    )
     corpora = store.list_epd_corpora()
-    _set_epd_loading_status(True, 100, "Live EPD loading complete")
+    if corpora:
+        selected_hash = corpora[0]["corpus_hash"]
+        records = store.list_epd_records(selected_hash)
+    else:
+        corpus_path = resolve_epd_corpus_path()
+        records = [epd.model_dump(mode="json") for epd in load_epd_corpus(corpus_path)]
+        selected_hash = store.save_epd_corpus(
+            None,
+            source_name=str(corpus_path),
+            records=records,
+        )
+        corpora = store.list_epd_corpora()
     return jsonify(
         {
             "corpora": corpora,
@@ -388,7 +707,64 @@ def list_epds() -> Response:
     )
 
 
+@web_bp.post("/api/epds")
+def create_epd() -> Response | tuple[Response, int]:
+    store = _get_store()
+    body = request.get_json(silent=True) or {}
+    corpus_hash = _resolve_target_corpus_hash(
+        store, body.pop("corpus_hash", None) or request.args.get("corpus_hash")
+    )
+    source_name = str(body.get("source") or "Manual EPD Entry").strip()
+    try:
+        epd = EPDRecord.model_validate(body)
+    except ValidationError as exc:
+        return jsonify({"error": "Invalid EPD record", "details": exc.errors()}), 400
+    if store.get_epd_record(corpus_hash, epd.epd_id) is not None:
+        return jsonify({"error": f"EPD '{epd.epd_id}' already exists in corpus '{corpus_hash}'"}), 409
+    record = epd.model_dump(mode="json")
+    store.save_epd_record(record, corpus_hash=corpus_hash, source_name=source_name)
+    return jsonify({"corpus_hash": corpus_hash, "record": record}), 201
+
+
+@web_bp.patch("/api/epds/<epd_id>")
+@web_bp.put("/api/epds/<epd_id>")
+def update_epd(epd_id: str) -> Response | tuple[Response, int]:
+    store = _get_store()
+    body = request.get_json(silent=True) or {}
+    corpus_hash = _resolve_target_corpus_hash(
+        store, body.pop("corpus_hash", None) or request.args.get("corpus_hash")
+    )
+    existing = store.get_epd_record(corpus_hash, epd_id)
+    if existing is None:
+        return jsonify({"error": f"EPD '{epd_id}' not found in corpus '{corpus_hash}'"}), 404
+    merged = {**existing, **body, "epd_id": epd_id}
+    try:
+        epd = EPDRecord.model_validate(merged)
+    except ValidationError as exc:
+        return jsonify({"error": "Invalid EPD record", "details": exc.errors()}), 400
+    record = epd.model_dump(mode="json")
+    store.save_epd_record(
+        record,
+        corpus_hash=corpus_hash,
+        source_name=str(record.get("source") or "Updated EPD"),
+    )
+    return jsonify({"corpus_hash": corpus_hash, "record": record})
+
+
+@web_bp.delete("/api/epds/<epd_id>")
+def delete_epd(epd_id: str) -> Response | tuple[Response, int]:
+    store = _get_store()
+    body = request.get_json(silent=True) or {}
+    corpus_hash = _resolve_target_corpus_hash(
+        store, body.get("corpus_hash") or request.args.get("corpus_hash")
+    )
+    if not store.delete_epd_record(corpus_hash, epd_id):
+        return jsonify({"error": f"EPD '{epd_id}' not found in corpus '{corpus_hash}'"}), 404
+    return jsonify({"deleted": True, "epd_id": epd_id, "corpus_hash": corpus_hash})
+
+
 @web_bp.post("/api/epds/refresh")
+@web_bp.post("/api/epds/refresh/start")
 def refresh_epds() -> Response | tuple[Response, int]:
     store = _get_store()
     body = request.get_json(silent=True) or {}
@@ -398,41 +774,68 @@ def refresh_epds() -> Response | tuple[Response, int]:
         ws_id = ws_list[0]["workspace_id"] if ws_list else uuid.uuid4().hex
         if not ws_list:
             store.create_workspace(ws_id)
-    _set_epd_loading_status(True, 5, "Connecting to live EPD sources...")
-    try:
-        epds = fetch_live_epd_corpus(
-            progress_callback=lambda pct, text: _set_epd_loading_status(
-                True,
-                pct,
-                text,
-            )
-        )
-        records = [epd.model_dump(mode="json") for epd in epds]
-        selected_hash = store.save_epd_corpus(
-            ws_id,
-            source_name="Live ÖKOBAUDAT + EPD Australasia",
-            records=records,
-        )
-        _set_epd_loading_status(True, 100, "Live EPD loading complete")
-        return jsonify(
+    payload, code = _start_epd_refresh_job(store, ws_id)
+    return jsonify(payload), code
+
+
+@web_bp.post("/api/epds/refresh/pause")
+def pause_epd_refresh() -> Response | tuple[Response, int]:
+    with EPD_LOADING_STATUS_LOCK:
+        if EPD_LOADING_STATUS.get("status") != "running":
+            return jsonify({"error": f"Cannot pause EPD loading in status '{EPD_LOADING_STATUS.get('status')}'"}), 409
+        EPD_PAUSE_EVENT.clear()
+        EPD_LOADING_STATUS.update(
             {
-                "count": len(records),
-                "source": "Live ÖKOBAUDAT + EPD Australasia",
-                "corpora": store.list_epd_corpora(),
-                "selected_hash": selected_hash,
-                "records": records,
+                "status": "paused",
+                "active": True,
+                "is_running": False,
+                "is_paused": True,
+                "text": "Live EPD loading paused",
             }
         )
-    except LiveEPDFetchError as exc:
-        _set_epd_loading_status(False, 100, f"EPD loading failed: {exc}")
-        return jsonify({"error": str(exc)}), 502
+        return jsonify(dict(EPD_LOADING_STATUS))
+
+
+@web_bp.post("/api/epds/refresh/resume")
+def resume_epd_refresh() -> Response | tuple[Response, int]:
+    with EPD_LOADING_STATUS_LOCK:
+        if EPD_LOADING_STATUS.get("status") != "paused":
+            return jsonify({"error": f"Cannot resume EPD loading in status '{EPD_LOADING_STATUS.get('status')}'"}), 409
+        EPD_PAUSE_EVENT.set()
+        EPD_LOADING_STATUS.update(
+            {
+                "status": "running",
+                "active": True,
+                "is_running": True,
+                "is_paused": False,
+                "text": "Resuming live EPD loading...",
+            }
+        )
+        return jsonify(dict(EPD_LOADING_STATUS))
+
+
+@web_bp.post("/api/epds/refresh/stop")
+def stop_epd_refresh() -> Response | tuple[Response, int]:
+    with EPD_LOADING_STATUS_LOCK:
+        if EPD_LOADING_STATUS.get("status") not in ("running", "paused"):
+            return jsonify({"error": f"Cannot stop EPD loading in status '{EPD_LOADING_STATUS.get('status')}'"}), 409
+        EPD_STOP_EVENT.set()
+        EPD_PAUSE_EVENT.set()
+        EPD_LOADING_STATUS.update(
+            {
+                "status": "stopped",
+                "active": False,
+                "is_running": False,
+                "is_paused": False,
+                "text": "Stopping live EPD loading...",
+            }
+        )
+        return jsonify(dict(EPD_LOADING_STATUS))
 
 
 @web_bp.get("/api/epds/loading")
 def get_epd_loading_status() -> Response:
-    with EPD_LOADING_STATUS_LOCK:
-        status = dict(EPD_LOADING_STATUS)
-    return jsonify(status)
+    return jsonify(_get_epd_loading_snapshot())
 
 
 @web_bp.get("/api/workspaces/<workspace_id>/runs")

@@ -9,13 +9,13 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, TypeVar
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
+import httpx
 from pydantic import BaseModel, ValidationError
 
 from carbonmatch.config import cfg
@@ -93,6 +93,25 @@ def reset_stream_listener(
     _stream_listener.reset(token)
 
 
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None:
+        with _HTTP_CLIENT_LOCK:
+            if _HTTP_CLIENT is None:
+                _HTTP_CLIENT = httpx.Client(
+                    timeout=60.0,
+                    limits=httpx.Limits(
+                        max_connections=16,
+                        max_keepalive_connections=16,
+                    ),
+                )
+    return _HTTP_CLIENT
+
+
 def _call_claude(
     system_prompt: str,
     messages: list[dict[str, Any]],
@@ -114,27 +133,34 @@ def _call_claude(
     if on_chunk is not None:
         payload["stream"] = True
 
-    body = json.dumps(payload).encode("utf-8")
-    request = Request(
-        "https://api.anthropic.com/v1/messages",
-        data=body,
-        headers={
-            "content-type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-        },
-        method="POST",
-    )
+    headers = {
+        "content-type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    client = _get_http_client()
     try:
-        with urlopen(request, timeout=60) as response:
-            if on_chunk is None:
-                result = json.loads(response.read().decode("utf-8"))
-            else:
-                text_parts: list[str] = []
-                tokens_in = 0
-                tokens_out = 0
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
+        if on_chunk is None:
+            response = client.post(
+                "https://api.anthropic.com/v1/messages",
+                json=payload,
+                headers=headers,
+            )
+            response.raise_for_status()
+            result = response.json()
+        else:
+            text_parts: list[str] = []
+            tokens_in = 0
+            tokens_out = 0
+            with client.stream(
+                "POST",
+                "https://api.anthropic.com/v1/messages",
+                json=payload,
+                headers=headers,
+            ) as response:
+                response.raise_for_status()
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
                     if not line.startswith("data:"):
                         continue
                     data_str = line[5:].strip()
@@ -168,15 +194,17 @@ def _call_claude(
                         raise RuntimeError(
                             f"Claude API stream error: {err.get('message', event)}"
                         )
-                text = "".join(text_parts)
-                if not text:
-                    raise RuntimeError("Claude API returned no text content")
-                return text, tokens_in, tokens_out
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Claude API request failed ({exc.code}): {detail}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Claude API connection failed: {exc.reason}") from exc
+            text = "".join(text_parts)
+            if not text:
+                raise RuntimeError("Claude API returned no text content")
+            return text, tokens_in, tokens_out
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text
+        raise RuntimeError(
+            f"Claude API request failed ({exc.response.status_code}): {detail}"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise RuntimeError(f"Claude API connection failed: {exc}") from exc
 
     text = "\n".join(
         block["text"]

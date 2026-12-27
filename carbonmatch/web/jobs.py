@@ -14,9 +14,9 @@ from typing import Any
 
 from carbonmatch.agents.loop import reset_stream_listener, set_stream_listener
 from carbonmatch.config import cfg
-from carbonmatch.epd.loader import LiveEPDFetchError, fetch_live_epd_corpus
 from carbonmatch.epd.schema import EPDRecord
 from carbonmatch.orchestrate import (
+    AssessmentStopped,
     AssessmentSummary,
     ManualFactorInput,
     ReviewRequest,
@@ -128,6 +128,11 @@ class AssessmentJob:
     proxy_review_targets: list[str] = field(default_factory=list)
     error: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    pause_event: threading.Event = field(default_factory=threading.Event)
+    stop_event: threading.Event = field(default_factory=threading.Event)
+
+    def __post_init__(self) -> None:
+        self.pause_event.set()
 
 
 _JOBS_LOCK = threading.Lock()
@@ -144,7 +149,47 @@ def is_job_running(workspace_id: str) -> bool:
     if job is None:
         return False
     with job.lock:
-        return job.status == "running"
+        return job.status in ("running", "paused")
+
+
+def pause_assessment_job(workspace_id: str) -> tuple[bool, str | None]:
+    job = get_job(workspace_id)
+    if job is None:
+        return False, "No active assessment job for this workspace."
+    with job.lock:
+        if job.status != "running":
+            return False, f"Cannot pause assessment in status '{job.status}'."
+        job.pause_event.clear()
+        job.status = "paused"
+        job.progress_text = "Assessment paused"
+    return True, None
+
+
+def resume_assessment_job(workspace_id: str) -> tuple[bool, str | None]:
+    job = get_job(workspace_id)
+    if job is None:
+        return False, "No active assessment job for this workspace."
+    with job.lock:
+        if job.status != "paused":
+            return False, f"Cannot resume assessment in status '{job.status}'."
+        job.pause_event.set()
+        job.status = "running"
+        job.progress_text = "Resuming assessment..."
+    return True, None
+
+
+def stop_assessment_job(workspace_id: str) -> tuple[bool, str | None]:
+    job = get_job(workspace_id)
+    if job is None:
+        return False, "No active assessment job for this workspace."
+    with job.lock:
+        if job.status not in ("running", "paused"):
+            return False, f"Cannot stop assessment in status '{job.status}'."
+        job.stop_event.set()
+        job.pause_event.set()
+        job.status = "stopped"
+        job.progress_text = "Stopping assessment..."
+    return True, None
 
 
 def start_assessment_job(
@@ -288,23 +333,28 @@ def start_assessment_job(
                 root = Path(directory)
                 ifc_path = root / ifc_name
                 ifc_path.write_bytes(ifc_bytes)
-                progress_callback(
-                    WorkflowProgress(
-                        phase="started",
-                        stage="EPD_LOAD",
-                        target="assessment-wide",
-                        detail="Fetching live ÖKOBAUDAT and EPD Australasia sources",
+                stored_epds: list[EPDRecord] | None = None
+                corpora = thread_store.list_epd_corpora()
+                if corpora:
+                    selected_corpus = corpora[0]
+                    raw_records = thread_store.list_epd_records(
+                        selected_corpus["corpus_hash"]
                     )
-                )
-                live_epds = fetch_live_epd_corpus()
-                progress_callback(
-                    WorkflowProgress(
-                        phase="completed",
-                        stage="EPD_LOAD",
-                        target="assessment-wide",
-                        detail=f"Loaded {len(live_epds)} live EPD records",
-                    )
-                )
+                    if raw_records:
+                        stored_epds = [
+                            EPDRecord.model_validate(item) for item in raw_records
+                        ]
+                        progress_callback(
+                            WorkflowProgress(
+                                phase="completed",
+                                stage="EPD_LOAD",
+                                target="assessment-wide",
+                                detail=(
+                                    f"Loaded {len(stored_epds)} stored EPD records "
+                                    f"({selected_corpus['source_name']})"
+                                ),
+                            )
+                        )
                 summary = run_assessment(
                     ifc_path,
                     epd_path=None,
@@ -314,9 +364,22 @@ def start_assessment_job(
                     human_review_callback=human_review_callback,
                     defer_gwp_until_resolved=True,
                     reviewed_targets=approved_proxy_targets,
-                    epd_records=live_epds,
+                    epd_records=stored_epds,
+                    pause_event=job.pause_event,
+                    stop_event=job.stop_event,
                 )
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, LiveEPDFetchError) as exc:
+        except AssessmentStopped:
+            thread_store.finish_run(
+                workspace_id,
+                run_id,
+                status="stopped",
+                error_text="Assessment stopped by user",
+            )
+            with job.lock:
+                job.status = "stopped"
+                job.progress_text = "Assessment stopped"
+            return
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             thread_store.finish_run(
                 workspace_id,
                 run_id,

@@ -21,6 +21,7 @@ class SQLiteWorkspaceStore:
                 """
                 CREATE TABLE IF NOT EXISTS gui_workspaces (
                     workspace_id TEXT PRIMARY KEY,
+                    name TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     input_fingerprint TEXT,
@@ -97,6 +98,12 @@ class SQLiteWorkspaceStore:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(gui_workspaces)").fetchall()
+            }
+            if "name" not in cols:
+                conn.execute("ALTER TABLE gui_workspaces ADD COLUMN name TEXT")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -137,12 +144,56 @@ class SQLiteWorkspaceStore:
         with self._connection() as conn:
             rows = conn.execute(
                 """
-                SELECT workspace_id, ifc_name, created_at, updated_at
+                SELECT workspace_id, name, ifc_name, created_at, updated_at
                 FROM gui_workspaces
                 ORDER BY updated_at DESC
                 """
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def rename_workspace(self, workspace_id: str, name: str) -> bool:
+        with self._connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE gui_workspaces
+                SET name = ?, updated_at = ?
+                WHERE workspace_id = ?
+                """,
+                (name, self._now(), workspace_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_workspace(self, workspace_id: str) -> bool:
+        with self._connection() as conn:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM gui_workspaces WHERE workspace_id = ?",
+                    (workspace_id,),
+                ).fetchone()
+                is None
+            ):
+                return False
+            conn.execute(
+                "DELETE FROM gui_execution_events WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            conn.execute(
+                "DELETE FROM gui_review_state WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            conn.execute(
+                "DELETE FROM gui_runs WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            conn.execute(
+                "DELETE FROM workspace_epd_corpora WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            conn.execute(
+                "DELETE FROM gui_workspaces WHERE workspace_id = ?",
+                (workspace_id,),
+            )
+            return True
 
     def save_inputs(
         self,
@@ -220,7 +271,7 @@ class SQLiteWorkspaceStore:
         source_name: str,
         records: list[dict[str, Any]],
     ) -> str:
-        """Persist a complete normalized EPD corpus and link it to a workspace."""
+        """Persist normalized EPD records as individual rows in epd_records (no giant corpus_json blob)."""
         corpus_json = json.dumps(
             records,
             ensure_ascii=False,
@@ -236,14 +287,14 @@ class SQLiteWorkspaceStore:
                 INSERT INTO epd_corpora (
                     corpus_hash, source_name, corpus_json, record_count,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, '', ?, ?, ?)
                 ON CONFLICT(corpus_hash) DO UPDATE SET
                     source_name = excluded.source_name,
-                    corpus_json = excluded.corpus_json,
+                    corpus_json = '',
                     record_count = excluded.record_count,
                     updated_at = excluded.updated_at
                 """,
-                (corpus_hash, source_name, corpus_json, len(records), now, now),
+                (corpus_hash, source_name, len(records), now, now),
             )
             conn.execute(
                 "DELETE FROM epd_records WHERE corpus_hash = ?",
@@ -289,6 +340,83 @@ class SQLiteWorkspaceStore:
                 )
         return corpus_hash
 
+    def save_epd_record(
+        self,
+        record: dict[str, Any],
+        *,
+        corpus_hash: str = "live",
+        source_name: str = "Live ÖKOBAUDAT + EPD Australasia",
+        workspace_id: str | None = None,
+    ) -> None:
+        """Upsert a single EPD record immediately without waiting for the full corpus."""
+        now = self._now()
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO epd_corpora (
+                    corpus_hash, source_name, corpus_json, record_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, '', 0, ?, ?)
+                ON CONFLICT(corpus_hash) DO UPDATE SET
+                    source_name = excluded.source_name,
+                    corpus_json = '',
+                    updated_at = excluded.updated_at
+                """,
+                (corpus_hash, source_name, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO epd_records (
+                    corpus_hash, epd_id, name, material_class, tier_type,
+                    declared_unit, gwp_total, valid_until, country, source,
+                    record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(corpus_hash, epd_id) DO UPDATE SET
+                    name = excluded.name,
+                    material_class = excluded.material_class,
+                    tier_type = excluded.tier_type,
+                    declared_unit = excluded.declared_unit,
+                    gwp_total = excluded.gwp_total,
+                    valid_until = excluded.valid_until,
+                    country = excluded.country,
+                    source = excluded.source,
+                    record_json = excluded.record_json
+                """,
+                (
+                    corpus_hash,
+                    record["epd_id"],
+                    record["name"],
+                    record["material_class"],
+                    record["tier_type"],
+                    record["declared_unit"],
+                    record["gwp_total"],
+                    record["valid_until"],
+                    record.get("country", "AU"),
+                    record.get("source", ""),
+                    json.dumps(record, ensure_ascii=False, allow_nan=False),
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE epd_corpora
+                SET record_count = (
+                    SELECT COUNT(*) FROM epd_records WHERE corpus_hash = ?
+                ),
+                updated_at = ?
+                WHERE corpus_hash = ?
+                """,
+                (corpus_hash, now, corpus_hash),
+            )
+            if workspace_id is not None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO workspace_epd_corpora (
+                        workspace_id, corpus_hash
+                    ) VALUES (?, ?)
+                    """,
+                    (workspace_id, corpus_hash),
+                )
+
     def list_epd_records(self, corpus_hash: str) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(
@@ -301,6 +429,45 @@ class SQLiteWorkspaceStore:
                 (corpus_hash,),
             ).fetchall()
         return [json.loads(row["record_json"]) for row in rows]
+
+    def get_epd_record(
+        self, corpus_hash: str, epd_id: str
+    ) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT record_json
+                FROM epd_records
+                WHERE corpus_hash = ? AND epd_id = ?
+                """,
+                (corpus_hash, epd_id),
+            ).fetchone()
+        return json.loads(row["record_json"]) if row is not None else None
+
+    def delete_epd_record(self, corpus_hash: str, epd_id: str) -> bool:
+        now = self._now()
+        with self._connection() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM epd_records
+                WHERE corpus_hash = ? AND epd_id = ?
+                """,
+                (corpus_hash, epd_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            conn.execute(
+                """
+                UPDATE epd_corpora
+                SET record_count = (
+                    SELECT COUNT(*) FROM epd_records WHERE corpus_hash = ?
+                ),
+                updated_at = ?
+                WHERE corpus_hash = ?
+                """,
+                (corpus_hash, now, corpus_hash),
+            )
+            return True
 
     def list_epd_corpora(self) -> list[dict[str, Any]]:
         with self._connection() as conn:

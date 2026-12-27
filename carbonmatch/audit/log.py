@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from .models import AuditRecord
@@ -23,11 +24,12 @@ def estimate_cost_usd(model_id: str, tokens_in: int, tokens_out: int) -> float:
 
 class AuditLog:
     def __init__(self, db_path: Path | None = None) -> None:
+        self._lock = threading.Lock()
         self.records: list[AuditRecord] = []
         self.db_path = db_path
         if db_path is not None:
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(db_path) as conn:
+            with sqlite3.connect(db_path, timeout=30) as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS audit_log (
@@ -53,36 +55,37 @@ class AuditLog:
                 )
 
     def append(self, record: AuditRecord) -> None:
-        self.records.append(record)
-        if self.db_path is not None:
-            with sqlite3.connect(self.db_path) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO audit_log (
-                        timestamp, assessment_id, model_hash, global_id, portion_index,
-                        agent, model_id, prompt_version, tool_calls_json, decision_json,
-                        evidence_ref, tier, tokens_in, tokens_out, cost_usd, cache_hit
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record.timestamp,
-                        record.assessment_id,
-                        record.model_hash,
-                        record.global_id,
-                        record.portion_index,
-                        record.agent,
-                        record.model_id,
-                        record.prompt_version,
-                        json.dumps(record.tool_calls),
-                        json.dumps(record.decision),
-                        record.evidence_ref,
-                        record.tier,
-                        record.tokens_in,
-                        record.tokens_out,
-                        record.cost_usd,
-                        int(record.cache_hit),
-                    ),
-                )
+        with self._lock:
+            self.records.append(record)
+            if self.db_path is not None:
+                with sqlite3.connect(self.db_path, timeout=30) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log (
+                            timestamp, assessment_id, model_hash, global_id, portion_index,
+                            agent, model_id, prompt_version, tool_calls_json, decision_json,
+                            evidence_ref, tier, tokens_in, tokens_out, cost_usd, cache_hit
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record.timestamp,
+                            record.assessment_id,
+                            record.model_hash,
+                            record.global_id,
+                            record.portion_index,
+                            record.agent,
+                            record.model_id,
+                            record.prompt_version,
+                            json.dumps(record.tool_calls),
+                            json.dumps(record.decision),
+                            record.evidence_ref,
+                            record.tier,
+                            record.tokens_in,
+                            record.tokens_out,
+                            record.cost_usd,
+                            int(record.cache_hit),
+                        ),
+                    )
 
     def total_tokens(self) -> tuple[int, int]:
         return (

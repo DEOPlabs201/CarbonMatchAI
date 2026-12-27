@@ -9,6 +9,14 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from carbonmatch.config import cfg
+from carbonmatch.epd.loader import fetch_live_epd_corpus
+from carbonmatch.epd.sources import EPD_SOURCES
+from carbonmatch.persistence import SQLiteWorkspaceStore
+
 DEFAULT_INDEX = REPO_ROOT / "data" / "epd-index.json"
 DEFAULT_SOURCES = ("epd-australasia", "oekobaudat")
 
@@ -26,67 +34,60 @@ def refresh(
     australasia_limit: int,
     australasia_product_urls: list[str],
     oekobaudat_name: str,
-    oekobaudat_limit: int,
+    oekobaudat_limit: int | None,
     include_fixtures: bool,
 ) -> int:
     out = out.resolve()
-    generated: list[Path] = []
-
-    if "epd-australasia" in sources:
-        target = REPO_ROOT / "data" / "epd-australasia.json"
-        command = [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "fetch_epd_australasia.py"),
-            "--out",
-            str(target),
-            "--limit",
-            str(australasia_limit),
-        ]
-        if australasia_product_urls:
-            for url in australasia_product_urls:
-                command.extend(["--product-url", url])
-        else:
-            command.extend(["--search-url", "https://epd-australasia.com/epd-search/"])
-        subprocess.run(command, cwd=REPO_ROOT, check=True)
-        if not _read_records(target):
-            raise ValueError(
-                f"EPD Australasia returned no usable records; see its warnings report next to {target}"
-            )
-        generated.append(target)
-
-    if "oekobaudat" in sources:
-        target = REPO_ROOT / "data" / "oekobaudat.json"
-        command = [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "fetch_oekobaudat.py"),
-            "--name",
-            oekobaudat_name,
-            "--limit",
-            str(oekobaudat_limit),
-            "--valid-only",
-            "--out",
-            str(target),
-        ]
-        subprocess.run(command, cwd=REPO_ROOT, check=True)
-        if not _read_records(target):
-            raise ValueError(
-                f"ÖKOBAUDAT returned no usable records; see its errors report next to {target}"
-            )
-        generated.append(target)
-
+    store = SQLiteWorkspaceStore(cfg.db_path)
+    source_label = " + ".join(
+        "EPD Australasia" if s == "epd-australasia" else "ÖKOBAUDAT"
+        for s in sources
+    )
     if include_fixtures:
-        generated.append(REPO_ROOT / "tests" / "fixtures" / "epd_corpus.json")
-    if not generated:
-        raise ValueError("Select at least one source or --include-fixtures")
+        source_label = f"{source_label} + Fixtures" if source_label else "Fixtures"
+    corpus_hash = "live"
+    saved_count = 0
 
-    command = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "build_index.py"),
-        *(str(path) for path in generated),
-        "--out",
-        str(out),
-    ]
-    subprocess.run(command, cwd=REPO_ROOT, check=True)
+    def _save_one(rec: object) -> None:
+        nonlocal saved_count
+        payload = rec.model_dump(mode="json")  # type: ignore[attr-defined]
+        store.save_epd_record(
+            payload,
+            corpus_hash=corpus_hash,
+            source_name=f"Live {source_label}",
+        )
+        saved_count += 1
+        if saved_count % 10 == 0 or saved_count == 1:
+            print(f"  [db] saved {saved_count} record(s) -> latest: {payload['epd_id']}")
+
+    selected_sources = tuple(s for s in EPD_SOURCES if s.name in sources and s.enabled)
+    epds = fetch_live_epd_corpus(
+        sources=selected_sources,
+        name=oekobaudat_name,
+        limit=oekobaudat_limit,
+        australasia_limit=australasia_limit,
+        progress_callback=lambda pct, text: print(f"[{pct:3d}%] {text}"),
+        on_record=_save_one,
+    )
+    records = [epd.model_dump(mode="json") for epd in epds]
+    if include_fixtures:
+        for fixture in _read_records(REPO_ROOT / "tests" / "fixtures" / "epd_corpus.json"):
+            store.save_epd_record(
+                fixture,
+                corpus_hash=corpus_hash,
+                source_name=f"Live {source_label}",
+            )
+            records.append(fixture)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(records, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(
+        f"Saved {len(records)} unique records incrementally to {cfg.db_path} "
+        f"(corpus_hash={corpus_hash}) and {out}"
+    )
     return 0
 
 
@@ -119,14 +120,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--oekobaudat-name",
-        default="Transportbeton",
-        help="ÖKOBAUDAT process-name search query.",
+        default="",
+        help="Optional ÖKOBAUDAT process-name filter (default: empty, fetch all categories from source).",
     )
     parser.add_argument(
         "--oekobaudat-limit",
         type=int,
-        default=25,
-        help="Maximum number of ÖKOBAUDAT process records to fetch.",
+        default=None,
+        help="Optional maximum number of ÖKOBAUDAT process records to fetch (default: no cap).",
     )
     parser.add_argument(
         "--include-fixtures",
@@ -135,7 +136,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.australasia_limit < 1 or args.oekobaudat_limit < 1:
+    if args.australasia_limit < 1 or (args.oekobaudat_limit is not None and args.oekobaudat_limit < 1):
         parser.error("source limits must be positive integers")
     try:
         return refresh(

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import re
+import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -152,9 +155,14 @@ class AssessmentSummary(BaseModel):
     total_tokens_out: int
     total_cost_usd: float
     intake_steps: list[dict[str, Any]]
+    passed_validations: list[dict[str, Any]] = []
+    validation_summary: dict[str, Any] = {}
     intake_warnings: list[str]
     excluded_counts: dict[str, int]
     failure_modes: dict[str, int]
+    resolved_material_count: int = 0
+    unresolved_material_count: int = 0
+    material_resolution_summary: dict[str, Any] = {}
     portions: list[PortionAssessment]
     audit_records: list[dict[str, Any]]
 
@@ -206,6 +214,10 @@ def _record_human_review(
     )
 
 
+class AssessmentStopped(Exception):
+    """Raised cooperatively when a running assessment is stopped by the user."""
+
+
 def _derive_analogue_estimate(
     record: ElementRecord,
     analogues: list[EPDRecord],
@@ -253,8 +265,28 @@ def run_assessment(
     defer_gwp_until_resolved: bool = False,
     reviewed_targets: set[str] | None = None,
     epd_records: list[EPDRecord] | None = None,
+    pause_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> AssessmentSummary:
     """Assess an IFC model; optional callbacks report progress and request review."""
+    progress_lock = threading.Lock()
+    review_lock = threading.Lock()
+
+    def _check_control() -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise AssessmentStopped("Assessment stopped by user")
+        while pause_event is not None and not pause_event.is_set():
+            if stop_event is not None and stop_event.is_set():
+                raise AssessmentStopped("Assessment stopped by user")
+            pause_event.wait(0.1)
+        if stop_event is not None and stop_event.is_set():
+            raise AssessmentStopped("Assessment stopped by user")
+
+    def _safe_review(request: ReviewRequest) -> str | ManualFactorInput | None:
+        assert human_review_callback is not None
+        with review_lock:
+            return human_review_callback(request)
+
     def report_progress(
         phase: str,
         stage: str,
@@ -266,17 +298,18 @@ def run_assessment(
         cache_hit: bool = False,
     ) -> None:
         if progress_callback is not None:
-            progress_callback(
-                WorkflowProgress(
-                    phase=phase,
-                    stage=stage,
-                    target=target,
-                    detail=detail,
-                    model_id=model_id,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cache_hit=cache_hit,
-                )
+            with progress_lock:
+                progress_callback(
+                    WorkflowProgress(
+                        phase=phase,
+                        stage=stage,
+                        target=target,
+                        detail=detail,
+                        model_id=model_id,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cache_hit=cache_hit,
+                    )
             )
 
     assessment_id = f"ASM-{uuid.uuid4().hex[:8].upper()}"
@@ -356,7 +389,10 @@ def run_assessment(
         "user_supplied": None,
     }
 
-    for rec in import_report.records:
+    def _process_record(
+        rec: ElementRecord,
+    ) -> tuple[PortionAssessment, str, float | None]:
+        _check_control()
         any_cache_hit = False
         rejected_epds: list[dict[str, Any]] = []
 
@@ -457,7 +493,7 @@ def run_assessment(
                     "Material confidence is below the required threshold",
                     model_id="interactive-cli",
                 )
-                reviewed_material = human_review_callback(
+                reviewed_material = _safe_review(
                     ReviewRequest(
                         kind="material_class",
                         target=target,
@@ -533,6 +569,7 @@ def run_assessment(
             and interp_conf >= cfg.interpretation_confidence_threshold
             and rec.quantities
         ):
+            _check_control()
             # Step 2: EPD Matching (with cache)
             _, match_prompt_version = load_prompt("match")
             match_model_id = "deterministic-rules-v1"
@@ -714,7 +751,7 @@ def run_assessment(
                             "No admissible EPDs; requesting a user-supplied GWP factor",
                             model_id="interactive-cli",
                         )
-                        review_input = human_review_callback(
+                        review_input = _safe_review(
                             ReviewRequest(
                                 kind="manual_factor",
                                 target=target,
@@ -840,6 +877,7 @@ def run_assessment(
                     )
                     if estimate is not None:
                         _, _, estimate_confidence, _ = estimate
+                    review_status: str | None = None
 
                     if (
                         estimate_confidence is not None
@@ -853,7 +891,7 @@ def run_assessment(
                             "Analogue estimate is below the confidence threshold",
                             model_id="interactive-cli",
                         )
-                        review_input = human_review_callback(
+                        review_input = _safe_review(
                             ReviewRequest(
                                 kind="analogue_epds",
                                 target=target,
@@ -930,7 +968,10 @@ def run_assessment(
 
                     if estimate is not None:
                         est_val, interval, estimate_confidence, estimate_quantity = estimate
-                        if estimate_confidence >= cfg.confidence_threshold:
+                        if (
+                            estimate_confidence >= cfg.confidence_threshold
+                            or review_status == "confirmed"
+                        ):
                             assigned = AssignedFactor(
                                 value=est_val,
                                 unit=analogues[0].declared_unit,
@@ -946,8 +987,14 @@ def run_assessment(
                             )
 
                     infer_detail = (
-                        f"Assigned Tier 3 from {', '.join(analogue_ids)} "
-                        f"(confidence {estimate_confidence:.2f})"
+                        (
+                            f"Assigned Tier 3 from {', '.join(analogue_ids)} "
+                            f"(reviewer-confirmed; confidence {estimate_confidence:.2f})"
+                            if review_status == "confirmed"
+                            and estimate_confidence < cfg.confidence_threshold
+                            else f"Assigned Tier 3 from {', '.join(analogue_ids)} "
+                            f"(confidence {estimate_confidence:.2f})"
+                        )
                         if assigned is not None and estimate_confidence is not None
                         else (
                             f"Confidence {estimate_confidence:.2f} below threshold; "
@@ -1003,45 +1050,58 @@ def run_assessment(
                     cache_hit=inference_cache_hit,
                 )
 
-        # Accumulate totals
         if assigned is not None:
             tkey = (
                 str(assigned.tier)
                 if assigned.tier is not None
                 else "user_supplied"
             )
-            tier_counts[tkey] += 1
-            if gwp_val is not None:
-                if tier_gwp[tkey] is None:
-                    tier_gwp[tkey] = 0.0
-                tier_gwp[tkey] = round(tier_gwp[tkey] + gwp_val, 3)
         else:
-            tier_counts["unresolved"] += 1
+            tkey = "unresolved"
 
-        portions_out.append(
-            PortionAssessment(
-                global_id=rec.global_id,
-                portion_index=rec.portion_index,
-                ifc_class=rec.ifc_class,
-                name=rec.evidence.name,
-                container=rec.container,
-                declared_material=rec.declared_material,
-                resolved_material=resolved_mat,
-                material_basis=material_basis,
-                quantity_display=_format_qty(rec),
-                assigned_factor=assigned,
-                gwp_kgco2e=gwp_val,
-                flagged=rec.always_flag or (assigned is None) or (assigned.tier == 4),
-                flag_reason=(
-                    "Material interpretation confidence is below the required threshold"
-                    if agents_enabled
-                    and interp_conf < cfg.interpretation_confidence_threshold
-                    else None
-                ),
-                rejected_epds=rejected_epds,
-                cache_hit=any_cache_hit,
-            )
+        portion = PortionAssessment(
+            global_id=rec.global_id,
+            portion_index=rec.portion_index,
+            ifc_class=rec.ifc_class,
+            name=rec.evidence.name,
+            container=rec.container,
+            declared_material=rec.declared_material,
+            resolved_material=resolved_mat,
+            material_basis=material_basis,
+            quantity_display=_format_qty(rec),
+            assigned_factor=assigned,
+            gwp_kgco2e=gwp_val,
+            flagged=rec.always_flag or (assigned is None) or (assigned.tier == 4),
+            flag_reason=(
+                "Material interpretation confidence is below the required threshold"
+                if agents_enabled
+                and interp_conf < cfg.interpretation_confidence_threshold
+                else None
+            ),
+            rejected_epds=rejected_epds,
+            cache_hit=any_cache_hit,
         )
+        return portion, tkey, gwp_val
+
+    records = import_report.records
+    if agents_enabled and len(records) > 1:
+        max_workers = min(6, len(records))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(contextvars.copy_context().run, _process_record, rec)
+                for rec in records
+            ]
+            processed = [future.result() for future in futures]
+    else:
+        processed = [_process_record(rec) for rec in records]
+
+    for portion, tkey, gwp_val in processed:
+        tier_counts[tkey] += 1
+        if tkey != "unresolved" and gwp_val is not None:
+            if tier_gwp[tkey] is None:
+                tier_gwp[tkey] = 0.0
+            tier_gwp[tkey] = round(tier_gwp[tkey] + gwp_val, 3)
+        portions_out.append(portion)
 
     # Step 5: Verification Agent
     verify_payload = [
@@ -1103,6 +1163,7 @@ def run_assessment(
             p.flagged = True
             p.flag_reason = reasons.get(key, "Flagged by Verification Agent")
 
+    _check_control()
     if defer_gwp_until_resolved:
         all_factors_resolved = all(
             portion.assigned_factor is not None
@@ -1193,13 +1254,44 @@ def run_assessment(
         else None
     )
     tok_in, tok_out = audit_log.total_tokens()
+    intake_steps = list(import_report.intake["steps"])
+    passed_validations = [
+        step for step in intake_steps if str(step.get("status", "")).lower() == "pass"
+    ]
+    warned_validations = [
+        step for step in intake_steps if str(step.get("status", "")).lower() == "warn"
+    ]
+    failed_validations = [
+        step for step in intake_steps if str(step.get("status", "")).lower() == "fail"
+    ]
+    validation_summary = {
+        "total": len(intake_steps),
+        "passed": len(passed_validations),
+        "warned": len(warned_validations),
+        "failed": len(failed_validations),
+        "all_passed": len(failed_validations) == 0,
+    }
+    resolved_material_count = sum(
+        1
+        for portion in portions_out
+        if portion.resolved_material != "unknown_material"
+        and portion.material_basis != "unresolved"
+    )
+    unresolved_material_count = len(portions_out) - resolved_material_count
+    material_resolution_summary = {
+        "total_portions": len(portions_out),
+        "resolved_count": resolved_material_count,
+        "unresolved_count": unresolved_material_count,
+        "failure_mode_total": sum(import_report.failure_modes.values()),
+        "failure_modes": dict(import_report.failure_modes),
+    }
 
     return AssessmentSummary(
         assessment_id=assessment_id,
         model_hash=import_report.intake["model_hash"],
         file_name=import_report.intake["file_name"],
         schema_version=import_report.intake["schema"],
-        epd_corpus_path=str(corpus_path),
+        epd_corpus_path=corpus_label,
         epd_record_count=len(epd_corpus),
         total_elements=import_report.total_elements,
         total_portions=import_report.total_portions,
@@ -1210,10 +1302,15 @@ def run_assessment(
         total_tokens_in=tok_in,
         total_tokens_out=tok_out,
         total_cost_usd=audit_log.total_cost_usd(),
-        intake_steps=import_report.intake["steps"],
+        intake_steps=intake_steps,
+        passed_validations=passed_validations,
+        validation_summary=validation_summary,
         intake_warnings=import_report.intake["warnings"],
         excluded_counts=import_report.excluded_counts,
         failure_modes=import_report.failure_modes,
+        resolved_material_count=resolved_material_count,
+        unresolved_material_count=unresolved_material_count,
+        material_resolution_summary=material_resolution_summary,
         portions=portions_out,
         audit_records=[r.model_dump() for r in audit_log.records],
     )
