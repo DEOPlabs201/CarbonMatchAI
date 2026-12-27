@@ -63,17 +63,19 @@ AUSTRALASIA_HEADERS = {
 }
 
 
-def resolve_epd_corpus_path(path: Path | None = None) -> Path:
-    """Prefer a refreshed local corpus, falling back to bundled demo data."""
+def resolve_epd_corpus_path(path: Path | None = None) -> Path | None:
+    """Return an explicit corpus path or the local refreshed index; no demo fixture fallback."""
     if path is not None:
         return path
     if cfg.epd_index_path.is_file():
         return cfg.epd_index_path
-    return cfg.fixtures_dir / "epd_corpus.json"
+    return None
 
 
 def load_epd_corpus(path: Path | None = None) -> list[EPDRecord]:
     target = resolve_epd_corpus_path(path)
+    if target is None or not target.is_file():
+        return []
     raw = json.loads(target.read_text(encoding="utf-8"))
     return [EPDRecord.model_validate(item) for item in raw]
 

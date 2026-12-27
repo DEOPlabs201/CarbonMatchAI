@@ -18,8 +18,6 @@ from carbonmatch.epd.loader import (
     EPDFetchStopped,
     LiveEPDFetchError,
     fetch_live_epd_corpus,
-    load_epd_corpus,
-    resolve_epd_corpus_path,
 )
 from carbonmatch.epd.schema import EPDRecord
 from carbonmatch.epd.sources import get_enabled_sources
@@ -723,14 +721,8 @@ def list_epds() -> Response:
         selected_hash = corpora[0]["corpus_hash"]
         records = store.list_epd_records(selected_hash)
     else:
-        corpus_path = resolve_epd_corpus_path()
-        records = [epd.model_dump(mode="json") for epd in load_epd_corpus(corpus_path)]
-        selected_hash = store.save_epd_corpus(
-            None,
-            source_name=str(corpus_path),
-            records=records,
-        )
-        corpora = store.list_epd_corpora()
+        selected_hash = None
+        records = []
     return jsonify(
         {
             "corpora": corpora,
