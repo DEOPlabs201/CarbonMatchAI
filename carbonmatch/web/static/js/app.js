@@ -884,6 +884,19 @@ function renderChart(key, canvasId, labels, values, color, horizontal) {
 }
 
 /* EPD Library */
+async function fetchAndRenderEpds() {
+  const data = await api("/api/epds");
+  state.epds = {
+    corpora: data.corpora || [],
+    selectedHash: data.selected_hash || "",
+    records: data.records || [],
+  };
+  populateSelect("epd-mat-filter", "All materials", [...new Set(state.epds.records.map((r) => r.material_class))].sort());
+  populateSelect("epd-country-filter", "All countries", [...new Set(state.epds.records.map((r) => r.country || "AU"))].sort());
+  renderEpdTable();
+  return data;
+}
+
 function setEpdLoading(active, message = "Connecting to live EPD sources...") {
   const card = document.getElementById("epd-loading-card");
   const text = document.getElementById("epd-loading-text");
@@ -896,8 +909,10 @@ function setEpdLoading(active, message = "Connecting to live EPD sources...") {
     refreshButton.disabled = true;
     refreshButton.querySelector("span:last-child").textContent = "Loading EPD sources...";
     text.textContent = message;
-    fill.style.width = "5%";
-    pct.textContent = "5%";
+    if (!state.epdLoadingPoll) {
+      fill.style.width = "5%";
+      pct.textContent = "5%";
+    }
 
     if (state.epdLoadingPoll) window.clearInterval(state.epdLoadingPoll);
     state.epdLoadingPoll = window.setInterval(async () => {
@@ -906,11 +921,40 @@ function setEpdLoading(active, message = "Connecting to live EPD sources...") {
         const progress = Math.max(5, Math.min(100, Number(status.pct) || 0));
         fill.style.width = `${progress}%`;
         pct.textContent = `${progress}%`;
-        if (status.text) text.textContent = status.text;
+        const countNote = status.count ? ` (${status.count} saved)` : "";
+        if (status.text) text.textContent = `${status.text}${countNote}`;
+
+        if (status.status === "completed") {
+          setEpdLoading(false, "Live EPD loading complete");
+          await fetchAndRenderEpds();
+          toast(`Loaded ${status.count || state.epds.records.length} EPD records`, "success");
+        } else if (status.status === "stopped") {
+          window.clearInterval(state.epdLoadingPoll);
+          state.epdLoadingPoll = null;
+          refreshButton.disabled = false;
+          refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
+          text.textContent = `Live EPD loading stopped${countNote}`;
+          await fetchAndRenderEpds();
+          toast("Live EPD loading stopped", "info");
+        } else if (status.status === "error") {
+          window.clearInterval(state.epdLoadingPoll);
+          state.epdLoadingPoll = null;
+          refreshButton.disabled = false;
+          refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
+          text.textContent = status.text || `EPD loading failed: ${status.error || "Unknown error"}`;
+          toast(status.error || "EPD loading failed", "error");
+        } else if (status.status === "paused") {
+          refreshButton.disabled = false;
+          refreshButton.querySelector("span:last-child").textContent = "Resume EPD loading";
+          text.textContent = `Live EPD loading paused${countNote}`;
+        } else if (status.status === "running") {
+          refreshButton.disabled = true;
+          refreshButton.querySelector("span:last-child").textContent = "Loading EPD sources...";
+        }
       } catch (err) {
         text.textContent = `Unable to read EPD loading status: ${err.message}`;
       }
-    }, 300);
+    }, 1000);
   } else {
     if (state.epdLoadingPoll) {
       window.clearInterval(state.epdLoadingPoll);
@@ -918,29 +962,21 @@ function setEpdLoading(active, message = "Connecting to live EPD sources...") {
     }
     fill.style.width = "100%";
     pct.textContent = "100%";
-    text.textContent = "Live EPD loading complete";
+    text.textContent = message;
     refreshButton.disabled = false;
     refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
-    window.setTimeout(() => card.classList.add("hidden"), 600);
+    window.setTimeout(() => card.classList.add("hidden"), 1000);
   }
 }
 
 async function loadEpds() {
-  setEpdLoading(true);
   try {
-    const data = await api("/api/epds");
-    state.epds = {
-      corpora: data.corpora || [],
-      selectedHash: data.selected_hash || "",
-      records: data.records || [],
-    };
-
-    populateSelect("epd-mat-filter", "All materials", [...new Set(state.epds.records.map((r) => r.material_class))].sort());
-    populateSelect("epd-country-filter", "All countries", [...new Set(state.epds.records.map((r) => r.country || "AU"))].sort());
-    renderEpdTable();
-    setEpdLoading(false);
+    await fetchAndRenderEpds();
+    const loading = await api("/api/epds/loading");
+    if (loading.status === "running" || loading.status === "paused") {
+      setEpdLoading(true, loading.text || "Live EPD loading in progress...");
+    }
   } catch (err) {
-    setEpdLoading(false);
     const loadingText = document.getElementById("epd-loading-text");
     loadingText.textContent = `EPD loading failed: ${err.message}`;
     document.getElementById("epd-loading-card").classList.remove("hidden");
@@ -1164,30 +1200,23 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   document.getElementById("refresh-epds-btn").addEventListener("click", async () => {
-    setEpdLoading(true);
     try {
-      toast("Refreshing EPD sources...", "info");
-      const res = await api("/api/epds/refresh", {
+      setEpdLoading(true, "Connecting to live EPD sources...");
+      toast("Starting live EPD refresh...", "info");
+      await api("/api/epds/refresh", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workspace_id: state.workspaceId }),
       });
-      state.epds = {
-        corpora: res.corpora || [],
-        selectedHash: res.selected_hash || "",
-        records: res.records || [],
-      };
-      populateSelect("epd-mat-filter", "All materials", [...new Set(state.epds.records.map((r) => r.material_class))].sort());
-      populateSelect("epd-country-filter", "All countries", [...new Set(state.epds.records.map((r) => r.country || "AU"))].sort());
-      renderEpdTable();
-      setEpdLoading(false);
-      toast(`Refreshed ${res.count} EPD records`, "success");
     } catch (err) {
-      setEpdLoading(false);
-      const loadingText = document.getElementById("epd-loading-text");
-      loadingText.textContent = `EPD loading failed: ${err.message}`;
-      document.getElementById("epd-loading-card").classList.remove("hidden");
-      toast(err.message, "error");
+      if (String(err.message).toLowerCase().includes("already running")) {
+        setEpdLoading(true, "Live EPD loading already running...");
+        toast("Live EPD loading is already running", "info");
+      } else {
+        setEpdLoading(false, `EPD loading failed: ${err.message}`);
+        document.getElementById("epd-loading-card").classList.remove("hidden");
+        toast(err.message, "error");
+      }
     }
   });
 
