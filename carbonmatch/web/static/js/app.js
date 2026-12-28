@@ -6,7 +6,14 @@ const state = {
   workspace: null,
   currentPage: "assessment",
   pollTimer: null,
+  assessmentStatus: "idle",
   epds: { corpora: [], selectedHash: "", records: [] },
+  epdLoadingStatus: "idle",
+  epdModalMode: "create",
+  epdEditingId: null,
+  reviewFilterUnsavedFirst: true,
+  reviewFilterUnsavedOnly: false,
+  confirmCallback: null,
   runs: [],
   selectedRun: null,
   charts: { material: null, tier: null },
@@ -21,6 +28,28 @@ const state = {
     histDecisions: { page: 1, size: 15 },
   },
 };
+
+const FAILURE_MODE_LABELS = {
+  missing_material: "Missing material",
+  generic_material: "Generic material",
+  no_quantities: "No quantities",
+  proxy_element: "Proxy element",
+  layer_zero_thickness: "Zero-thickness layer",
+  duplicate_elements: "Duplicate elements",
+  unit_magnitude_mismatch: "Unit magnitude mismatch",
+  missing_spatial_structure: "Missing spatial structure",
+};
+
+const FAILURE_MODE_ORDER = [
+  "missing_material",
+  "generic_material",
+  "no_quantities",
+  "proxy_element",
+  "layer_zero_thickness",
+  "duplicate_elements",
+  "unit_magnitude_mismatch",
+  "missing_spatial_structure",
+];
 
 const PAGE_META = {
   assessment: {
@@ -81,11 +110,37 @@ function toast(msg, type = "info") {
   setTimeout(() => el.remove(), 3800);
 }
 
+function formatWorkspaceLabel(w) {
+  if (!w) return "Select workspace";
+  return (w.name && w.name.trim()) || w.ifc_name || `New assessment · ${w.workspace_id.slice(0, 8)}`;
+}
+
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove("hidden");
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add("hidden");
+}
+
+function showConfirmModal({ title, message, confirmText = "Delete", onConfirm }) {
+  document.getElementById("confirm-modal-title").textContent = title;
+  document.getElementById("confirm-modal-message").textContent = message;
+  document.getElementById("confirm-modal-submit").textContent = confirmText;
+  state.confirmCallback = onConfirm;
+  openModal("confirm-modal");
+}
+
 async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const details = Array.isArray(data.details)
+      ? ` (${data.details.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ")})`
+      : "";
+    throw new Error((data.error || `Request failed (${res.status})`) + details);
   }
   return data;
 }
@@ -190,7 +245,7 @@ function updateHeader() {
   const badgeEl = document.getElementById("header-badge");
   const ws = state.workspace;
   if (state.currentPage === "assessment") {
-    badgeEl.textContent = ws ? `Workspace · ${ws.workspace_id.slice(0, 8)}` : "Workspace";
+    badgeEl.textContent = ws ? formatWorkspaceLabel(ws) : "Workspace";
   } else if (state.currentPage === "review") {
     const openCount = ws
       ? Object.keys(ws.pending_reviews || {}).length + (ws.proxy_review_targets || []).length
@@ -212,13 +267,17 @@ function renderWorkspaceDropdown() {
   const menuEl = document.getElementById("ws-dropdown-menu");
   const dropdown = document.getElementById("ws-dropdown");
   const current = state.workspaces.find((w) => w.workspace_id === state.workspaceId);
-  labelEl.textContent = current
-    ? current.ifc_name || `New assessment · ${current.workspace_id.slice(0, 8)}`
-    : "Select workspace";
+  labelEl.textContent = formatWorkspaceLabel(current);
+
+  const isRunning = Boolean(state.workspace?.is_running);
+  const delBtn = document.getElementById("delete-workspace-btn");
+  const renBtn = document.getElementById("rename-workspace-btn");
+  if (delBtn) delBtn.disabled = !current || isRunning;
+  if (renBtn) renBtn.disabled = !current;
 
   menuEl.innerHTML = state.workspaces
     .map((w) => {
-      const label = w.ifc_name || `New assessment · ${w.workspace_id.slice(0, 8)}`;
+      const label = formatWorkspaceLabel(w);
       const isActive = w.workspace_id === state.workspaceId;
       return `
         <button type="button" class="ws-dropdown-item ${isActive ? "active" : ""}" data-ws-id="${esc(w.workspace_id)}">
@@ -236,6 +295,71 @@ function renderWorkspaceDropdown() {
       await selectWorkspace(item.dataset.wsId);
       renderWorkspaceDropdown();
     });
+  });
+}
+
+function openRenameWorkspaceModal() {
+  if (!state.workspace) return;
+  const input = document.getElementById("ws-rename-input");
+  const errEl = document.getElementById("ws-rename-error");
+  errEl.classList.add("hidden");
+  errEl.textContent = "";
+  input.value = state.workspace.name || state.workspace.ifc_name || "";
+  openModal("workspace-rename-modal");
+  setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 40);
+}
+
+async function submitRenameWorkspace(e) {
+  e.preventDefault();
+  if (!state.workspaceId) return;
+  const input = document.getElementById("ws-rename-input");
+  const errEl = document.getElementById("ws-rename-error");
+  const name = input.value.trim();
+  if (!name) {
+    errEl.textContent = "Workspace name is required.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+  try {
+    const updated = await api(`/api/workspaces/${state.workspaceId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    state.workspace = updated;
+    const idx = state.workspaces.findIndex((w) => w.workspace_id === state.workspaceId);
+    if (idx !== -1) state.workspaces[idx].name = updated.name;
+    closeModal("workspace-rename-modal");
+    renderWorkspaceDropdown();
+    updateHeader();
+    toast(`Renamed workspace to "${updated.name}"`, "success");
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+}
+
+function requestDeleteWorkspace() {
+  if (!state.workspace) return;
+  const label = formatWorkspaceLabel(state.workspace);
+  showConfirmModal({
+    title: "Delete workspace",
+    message: `Are you sure you want to permanently delete "${label}"? This removes its IFC input, review decisions, and execution history.`,
+    confirmText: "Delete workspace",
+    onConfirm: async () => {
+      try {
+        await api(`/api/workspaces/${state.workspaceId}`, { method: "DELETE" });
+        closeModal("confirm-modal");
+        toast(`Deleted workspace "${label}"`, "success");
+        await loadWorkspaces();
+      } catch (err) {
+        closeModal("confirm-modal");
+        toast(err.message, "error");
+      }
+    },
   });
 }
 
@@ -264,6 +388,7 @@ async function selectWorkspace(workspaceId) {
 
   const ws = await api(`/api/workspaces/${workspaceId}`);
   state.workspace = ws;
+  state.assessmentStatus = ws.is_running ? "running" : (ws.run_status || "idle");
   renderAll();
   if (ws.is_running) {
     startPolling();
@@ -355,21 +480,25 @@ function renderAssessmentView() {
   readyRev.className = `pill ${openReviews ? "pill-warning" : "pill-neutral"}`;
   readyRev.textContent = openReviews ? `${openReviews} pending` : "None";
 
-  const startBtn = document.getElementById("start-assessment-btn");
-  startBtn.disabled = !hasIfc || ws.is_running;
-  startBtn.querySelector("span:last-child").textContent = ws.is_running ? "Assessment running..." : "Start assessment";
+  renderIfcValidations(ws);
+  renderResolutionAndFailureModes(ws);
+  syncAssessmentControls();
 
   const banner = document.getElementById("assessment-status-banner");
-  if (ws.last_error && !ws.is_running) {
+  const isActiveJob = ws.is_running || state.assessmentStatus === "running" || state.assessmentStatus === "paused";
+  if (ws.run_status === "stopped" && !isActiveJob) {
+    banner.className = "alert-banner alert-warning";
+    banner.innerHTML = `<span>Assessment was stopped by user. Click <strong>Start assessment</strong> to run again.</span>`;
+  } else if ((ws.last_error || ws.run_status === "error") && !isActiveJob) {
     banner.className = "alert-banner alert-error";
-    banner.innerHTML = `<span>${esc(ws.last_error)}</span>`;
-  } else if (hasGwp && !ws.is_running) {
+    banner.innerHTML = `<span>${esc(ws.last_error || "Assessment failed. Check Execution history for details.")}</span>`;
+  } else if (hasGwp && !isActiveJob) {
     banner.className = "alert-banner alert-success";
     banner.innerHTML = `
       <span>Assessment complete — Total GWP: <strong>${Number(summary.total_gwp_kgco2e).toLocaleString(undefined, { maximumFractionDigits: 3 })} kgCO2e</strong> across ${summary.total_portions} portions.</span>
       <button class="btn-secondary" onclick="switchPage('results')">Open Results →</button>
     `;
-  } else if (summary && openReviews > 0 && !ws.is_running) {
+  } else if (summary && openReviews > 0 && !isActiveJob) {
     banner.className = "alert-banner alert-warning";
     banner.innerHTML = `
       <span>Assessment paused for human review: <strong>${openReviews} item(s)</strong> require confirmation before GWP is released.</span>
@@ -380,16 +509,173 @@ function renderAssessmentView() {
     banner.innerHTML = "";
   }
 
-  document.getElementById("live-job-card").classList.toggle("hidden", !ws.is_running);
+  document.getElementById("live-job-card").classList.toggle("hidden", !isActiveJob);
 
   const recentWrap = document.getElementById("recent-execution-wrap");
-  if (ws.events && ws.events.length && !ws.is_running) {
+  if (ws.events && ws.events.length && !isActiveJob) {
     const last = ws.events[ws.events.length - 1];
     recentWrap.classList.remove("hidden");
     document.getElementById("recent-execution-body").innerHTML = renderEventCard(last);
   } else {
     recentWrap.classList.add("hidden");
   }
+}
+
+function renderIfcValidations(ws) {
+  const box = document.getElementById("ifc-validations-box");
+  if (!box) return;
+  const summary = ws?.summary;
+  const steps = summary?.intake_steps || [];
+  const passed = ws?.passed_validations?.length
+    ? ws.passed_validations
+    : steps.filter((s) => String(s.status || "").toLowerCase() === "pass");
+
+  if (!summary || (steps.length === 0 && passed.length === 0)) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+
+  const vs = ws.validation_summary || {};
+  const total = vs.total ?? steps.length;
+  const passedCount = vs.passed ?? passed.length;
+  const warnedCount = vs.warned ?? steps.filter((s) => String(s.status || "").toLowerCase() === "warn").length;
+  const failedCount = vs.failed ?? steps.filter((s) => String(s.status || "").toLowerCase() === "fail").length;
+
+  const badgeClass = failedCount > 0 ? "pill-error" : warnedCount > 0 ? "pill-warning" : "pill-success";
+  const badgeText = failedCount > 0
+    ? `${passedCount}/${total} passed · ${failedCount} failed`
+    : warnedCount > 0
+      ? `${passedCount}/${total} passed · ${warnedCount} warned`
+      : `${passedCount}/${total} passed`;
+
+  const displaySteps = steps.length ? steps : passed;
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="validation-header">
+      <span class="validation-title">IFC parsing validations</span>
+      <span class="pill ${badgeClass}">${esc(badgeText)}</span>
+    </div>
+    <div class="validation-list">
+      ${displaySteps.map((s) => {
+        const st = String(s.status || "pass").toLowerCase();
+        const itemCls = st === "fail" ? "fail" : st === "warn" ? "warn" : "pass";
+        const pillCls = st === "fail" ? "pill-error" : st === "warn" ? "pill-warning" : "pill-success";
+        const pillTxt = st === "fail" ? "Failed" : st === "warn" ? "Warn" : "Passed";
+        return `
+          <div class="validation-item ${itemCls}">
+            <div class="validation-item-left">
+              <span class="validation-step-num">${esc(s.step ?? "✓")}</span>
+              <div>
+                <div class="validation-item-name">${esc(s.name || `Step ${s.step ?? ""}`)}</div>
+                <div class="validation-item-detail">${esc(s.detail || "")}</div>
+              </div>
+            </div>
+            <span class="pill ${pillCls}">${pillTxt}</span>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function renderResolutionAndFailureModes(ws) {
+  const box = document.getElementById("material-resolution-box");
+  if (!box) return;
+  const summary = ws?.summary;
+  if (!summary) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+
+  const resolvedCount = ws.resolved_material_count ?? summary.resolved_material_count ?? 0;
+  const unresolvedCount = ws.unresolved_material_count ?? summary.unresolved_material_count ?? 0;
+  const fm = ws.failure_modes || summary.failure_modes || {};
+  const fmTotal = Object.values(fm).reduce((acc, v) => acc + Number(v || 0), 0);
+
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div>
+      <div class="resolution-section-title">Material resolution</div>
+      <div class="resolution-counts-grid">
+        <div class="resolution-stat resolved">
+          <span>Resolved</span>
+          <span class="pill pill-success">${resolvedCount}</span>
+        </div>
+        <div class="resolution-stat unresolved">
+          <span>Unresolved</span>
+          <span class="pill ${unresolvedCount > 0 ? "pill-warning" : "pill-neutral"}">${unresolvedCount}</span>
+        </div>
+      </div>
+    </div>
+    <div>
+      <div class="failure-modes-header">
+        <span class="resolution-section-title m-0">Failure modes (8 categories)</span>
+        <span class="pill ${fmTotal > 0 ? "pill-warning" : "pill-success"}">${fmTotal} total</span>
+      </div>
+      <div class="failure-modes-grid">
+        ${FAILURE_MODE_ORDER.map((key) => {
+          const count = Number(fm[key] || 0);
+          const label = FAILURE_MODE_LABELS[key] || key.replace(/_/g, " ");
+          return `
+            <div class="failure-mode-chip ${count > 0 ? "has-issues" : ""}">
+              <span>${esc(label)}</span>
+              <span class="failure-mode-count">${count}</span>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function syncAssessmentControls() {
+  const ws = state.workspace;
+  const hasIfc = Boolean(ws?.has_ifc);
+  const st = state.assessmentStatus;
+  const isRunning = st === "running";
+  const isPaused = st === "paused";
+
+  const startBtn = document.getElementById("start-assessment-btn");
+  const pauseBtn = document.getElementById("pause-assessment-btn");
+  const stopBtn = document.getElementById("stop-assessment-btn");
+  const livePauseBtn = document.getElementById("live-pause-btn");
+  const liveResumeBtn = document.getElementById("live-resume-btn");
+  const liveStopBtn = document.getElementById("live-stop-btn");
+  const liveDot = document.getElementById("live-dot");
+  const liveKicker = document.getElementById("live-job-kicker");
+  const liveFill = document.getElementById("live-progress-fill");
+  const delWsBtn = document.getElementById("delete-workspace-btn");
+
+  if (startBtn) {
+    startBtn.disabled = !hasIfc || isRunning;
+    const icon = startBtn.querySelector(".material-symbols-rounded");
+    const txt = startBtn.querySelector("span:last-child");
+    if (isPaused) {
+      if (icon) icon.textContent = "play_arrow";
+      if (txt) txt.textContent = "Resume";
+    } else if (isRunning) {
+      if (icon) icon.textContent = "hourglass_top";
+      if (txt) txt.textContent = "Running...";
+    } else {
+      if (icon) icon.textContent = "play_arrow";
+      if (txt) txt.textContent = "Start assessment";
+    }
+  }
+  if (pauseBtn) pauseBtn.disabled = !isRunning;
+  if (stopBtn) stopBtn.disabled = !(isRunning || isPaused);
+
+  if (livePauseBtn) livePauseBtn.classList.toggle("hidden", !isRunning);
+  if (liveResumeBtn) liveResumeBtn.classList.toggle("hidden", !isPaused);
+  if (liveStopBtn) liveStopBtn.disabled = !(isRunning || isPaused);
+  if (liveDot) liveDot.classList.toggle("paused", isPaused);
+  if (liveFill) liveFill.classList.toggle("paused", isPaused);
+  if (liveKicker) {
+    liveKicker.classList.toggle("paused", isPaused);
+    liveKicker.textContent = isPaused ? "Live Assessment Paused" : "Live Assessment Running";
+  }
+  if (delWsBtn) delWsBtn.disabled = !ws || isRunning || isPaused;
 }
 
 function renderEventCard(ev) {
@@ -426,13 +712,62 @@ async function uploadIfcFile(file) {
 
 async function startAssessment() {
   if (!state.workspaceId) return;
+  if (state.assessmentStatus === "paused") {
+    await resumeAssessment();
+    return;
+  }
   try {
     await api(`/api/workspaces/${state.workspaceId}/assess`, { method: "POST" });
     state.workspace.is_running = true;
+    state.assessmentStatus = "running";
+    document.getElementById("live-pct-badge").textContent = "4%";
+    document.getElementById("live-progress-fill").style.width = "4%";
+    document.getElementById("live-progress-text").textContent = "Starting assessment...";
+    document.getElementById("live-latest-event").innerHTML = "";
+    document.getElementById("live-agent-console").classList.add("hidden");
     renderAssessmentView();
     startPolling();
   } catch (err) {
     toast(err.message, "error");
+    pollStatus();
+  }
+}
+
+async function pauseAssessment() {
+  if (!state.workspaceId) return;
+  try {
+    await api(`/api/workspaces/${state.workspaceId}/assess/pause`, { method: "POST" });
+    state.assessmentStatus = "paused";
+    syncAssessmentControls();
+    toast("Assessment paused", "info");
+  } catch (err) {
+    toast(err.message, "error");
+    pollStatus();
+  }
+}
+
+async function resumeAssessment() {
+  if (!state.workspaceId) return;
+  try {
+    await api(`/api/workspaces/${state.workspaceId}/assess/resume`, { method: "POST" });
+    state.assessmentStatus = "running";
+    syncAssessmentControls();
+    toast("Assessment resumed", "success");
+    if (!state.pollTimer) startPolling();
+  } catch (err) {
+    toast(err.message, "error");
+    pollStatus();
+  }
+}
+
+async function stopAssessment() {
+  if (!state.workspaceId) return;
+  try {
+    await api(`/api/workspaces/${state.workspaceId}/assess/stop`, { method: "POST" });
+    toast("Stopping assessment...", "info");
+  } catch (err) {
+    toast(err.message, "error");
+    pollStatus();
   }
 }
 
@@ -453,11 +788,14 @@ async function pollStatus() {
   if (!state.workspaceId) return;
   try {
     const st = await api(`/api/workspaces/${state.workspaceId}/status`);
-    if (st.status === "running") {
+    if (st.status === "running" || st.status === "paused") {
+      state.assessmentStatus = st.status;
       document.getElementById("live-job-card").classList.remove("hidden");
       document.getElementById("live-pct-badge").textContent = `${Math.round(st.pct)}%`;
-      document.getElementById("live-progress-text").textContent = st.progress_text || "Running...";
+      document.getElementById("live-progress-text").textContent =
+        st.progress_text || (st.status === "paused" ? "Assessment paused" : "Running...");
       document.getElementById("live-progress-fill").style.width = `${st.pct}%`;
+      syncAssessmentControls();
 
       if (st.events && st.events.length) {
         document.getElementById("live-latest-event").innerHTML = renderEventCard(st.events[st.events.length - 1]);
@@ -474,8 +812,10 @@ async function pollStatus() {
       }
     } else {
       stopPolling();
+      state.assessmentStatus = st.status || "idle";
       await selectWorkspace(state.workspaceId);
       if (st.status === "completed") toast("Assessment complete!", "success");
+      else if (st.status === "stopped") toast("Assessment stopped", "info");
       else if (st.status === "error") toast(st.error || "Assessment failed", "error");
     }
   } catch {
@@ -523,13 +863,49 @@ function renderReviewView() {
   document.getElementById("rev-kpi-rem").textContent = totalOpen - totalSaved;
   document.getElementById("rev-kpi-proxy").textContent = proxyTargets.length;
 
-  const materialItems = pendingEntries.filter(([, req]) => req.kind === "material_class");
-  const otherItems = pendingEntries.filter(([, req]) => req.kind !== "material_class");
+  const remainingCount = totalOpen - totalSaved;
+  const allSaved = remainingCount === 0;
+
+  const unsavedPill = document.getElementById("review-unsaved-count-pill");
+  if (unsavedPill) {
+    unsavedPill.textContent = remainingCount;
+    unsavedPill.className = `pill ${allSaved ? "pill-neutral" : "pill-warning"}`;
+  }
+  const unsavedFirstBtn = document.getElementById("review-unsaved-first-btn");
+  if (unsavedFirstBtn) {
+    unsavedFirstBtn.disabled = allSaved;
+    unsavedFirstBtn.classList.toggle("active", !allSaved && state.reviewFilterUnsavedFirst);
+    unsavedFirstBtn.setAttribute("aria-pressed", String(!allSaved && state.reviewFilterUnsavedFirst));
+  }
+  const unsavedOnlyBtn = document.getElementById("review-unsaved-only-btn");
+  if (unsavedOnlyBtn) {
+    unsavedOnlyBtn.disabled = allSaved;
+    if (allSaved) state.reviewFilterUnsavedOnly = false;
+    unsavedOnlyBtn.classList.toggle("active", !allSaved && state.reviewFilterUnsavedOnly);
+    unsavedOnlyBtn.setAttribute("aria-pressed", String(!allSaved && state.reviewFilterUnsavedOnly));
+  }
+
+  let materialItems = pendingEntries.filter(([, req]) => req.kind === "material_class");
+  let otherItems = pendingEntries.filter(([, req]) => req.kind !== "material_class");
+  let displayedProxies = [...proxyTargets];
+
+  if (state.reviewFilterUnsavedOnly) {
+    materialItems = materialItems.filter(([k]) => !(k in answers));
+    otherItems = otherItems.filter(([k]) => !(k in answers));
+    displayedProxies = displayedProxies.filter((t) => !approvedProxies.has(t));
+  }
+
+  if (state.reviewFilterUnsavedFirst) {
+    materialItems.sort(([ka], [kb]) => Number(ka in answers) - Number(kb in answers) || ka.localeCompare(kb));
+    otherItems.sort(([ka], [kb]) => Number(ka in answers) - Number(kb in answers) || ka.localeCompare(kb));
+    displayedProxies.sort((ta, tb) => Number(approvedProxies.has(ta)) - Number(approvedProxies.has(tb)) || ta.localeCompare(tb));
+  }
+
   document.getElementById("rev-mat-count").textContent = materialItems.length;
-  document.getElementById("rev-other-count").textContent = otherItems.length + proxyTargets.length;
+  document.getElementById("rev-other-count").textContent = otherItems.length + displayedProxies.length;
 
   // Auto-select "EPD, Factor & Proxy" when there are no material items left
-  if (materialItems.length === 0 && (otherItems.length + proxyTargets.length) > 0) {
+  if (materialItems.length === 0 && (otherItems.length + displayedProxies.length) > 0) {
     document.querySelectorAll("#review-tabs .tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === "rev-tab-other");
     });
@@ -546,18 +922,20 @@ function renderReviewView() {
     const list = document.getElementById("rev-mat-list");
     list.innerHTML = slice.length
       ? slice.map(([key, req]) => renderReviewCard(key, req, portionsMap, answers)).join("")
-      : `<div class="card-note">No material classification items require review.</div>`;
+      : `<div class="card-note">${state.reviewFilterUnsavedOnly ? "No unsaved material classification items remain." : "No material classification items require review."}</div>`;
     bindReviewForms(list);
   });
 
   renderPagination("rev-other-pagination", otherItems, "revOther", "factor items", (slice) => {
     const list = document.getElementById("rev-other-list");
-    list.innerHTML = slice.map(([key, req]) => renderReviewCard(key, req, portionsMap, answers)).join("");
+    list.innerHTML = slice.length
+      ? slice.map(([key, req]) => renderReviewCard(key, req, portionsMap, answers)).join("")
+      : `<div class="card-note">${state.reviewFilterUnsavedOnly ? "No unsaved factor items remain." : ""}</div>`;
     bindReviewForms(list);
   });
 
   const proxyList = document.getElementById("rev-proxy-list");
-  proxyList.innerHTML = proxyTargets
+  proxyList.innerHTML = displayedProxies
     .map((target) => {
       const p = portionsMap[target];
       if (!p) return "";
@@ -906,32 +1284,72 @@ async function fetchAndRenderEpds() {
   return data;
 }
 
+function syncEpdLoadingControls() {
+  const st = state.epdLoadingStatus;
+  const isRunning = st === "running";
+  const isPaused = st === "paused";
+
+  const startBtn = document.getElementById("refresh-epds-btn");
+  const cardPauseBtn = document.getElementById("epd-card-pause-btn");
+  const cardResumeBtn = document.getElementById("epd-card-resume-btn");
+  const cardStopBtn = document.getElementById("epd-card-stop-btn");
+  const dot = document.getElementById("epd-live-dot");
+  const kicker = document.getElementById("epd-live-kicker");
+  const fill = document.getElementById("epd-loading-fill");
+
+  if (startBtn) {
+    startBtn.disabled = isRunning;
+    const icon = startBtn.querySelector(".material-symbols-rounded");
+    const txt = startBtn.querySelector("span:last-child");
+    if (isPaused) {
+      if (icon) icon.textContent = "play_arrow";
+      if (txt) txt.textContent = "Resume EPD load";
+    } else if (isRunning) {
+      if (icon) icon.textContent = "hourglass_top";
+      if (txt) txt.textContent = "Loading...";
+    } else {
+      if (icon) icon.textContent = "play_arrow";
+      if (txt) txt.textContent = "Start EPD load";
+    }
+  }
+
+  if (cardPauseBtn) cardPauseBtn.classList.toggle("hidden", !isRunning);
+  if (cardResumeBtn) cardResumeBtn.classList.toggle("hidden", !isPaused);
+  if (cardStopBtn) cardStopBtn.disabled = !(isRunning || isPaused);
+  if (dot) dot.classList.toggle("paused", isPaused);
+  if (fill) fill.classList.toggle("paused", isPaused);
+  if (kicker) {
+    kicker.classList.toggle("paused", isPaused);
+    kicker.textContent = isPaused ? "EPD loading paused" : "Loading live EPD sources";
+  }
+}
+
 function setEpdLoading(active, message = "Connecting to live EPD sources...") {
   const card = document.getElementById("epd-loading-card");
   const text = document.getElementById("epd-loading-text");
   const fill = document.getElementById("epd-loading-fill");
   const pct = document.getElementById("epd-loading-pct");
-  const refreshButton = document.getElementById("refresh-epds-btn");
 
   if (active) {
     card.classList.remove("hidden");
-    refreshButton.disabled = true;
-    refreshButton.querySelector("span:last-child").textContent = "Loading EPD sources...";
     text.textContent = message;
     if (!state.epdLoadingPoll) {
       fill.style.width = "5%";
       pct.textContent = "5%";
     }
+    syncEpdLoadingControls();
 
     if (state.epdLoadingPoll) window.clearInterval(state.epdLoadingPoll);
     state.epdLoadingPoll = window.setInterval(async () => {
       try {
         const status = await api("/api/epds/loading");
+        state.epdLoadingStatus = status.status || "idle";
         const progress = Math.max(5, Math.min(100, Number(status.pct) || 0));
         fill.style.width = `${progress}%`;
         pct.textContent = `${progress}%`;
         const countNote = status.count ? ` (${status.count} saved)` : "";
         if (status.text) text.textContent = `${status.text}${countNote}`;
+        syncEpdLoadingControls();
 
         if (status.status === "completed") {
           setEpdLoading(false, "Live EPD loading complete");
@@ -940,25 +1358,20 @@ function setEpdLoading(active, message = "Connecting to live EPD sources...") {
         } else if (status.status === "stopped") {
           window.clearInterval(state.epdLoadingPoll);
           state.epdLoadingPoll = null;
-          refreshButton.disabled = false;
-          refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
+          state.epdLoadingStatus = "stopped";
+          syncEpdLoadingControls();
           text.textContent = `Live EPD loading stopped${countNote}`;
           await fetchAndRenderEpds();
           toast("Live EPD loading stopped", "info");
         } else if (status.status === "error") {
           window.clearInterval(state.epdLoadingPoll);
           state.epdLoadingPoll = null;
-          refreshButton.disabled = false;
-          refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
+          state.epdLoadingStatus = "error";
+          syncEpdLoadingControls();
           text.textContent = status.text || `EPD loading failed: ${status.error || "Unknown error"}`;
           toast(status.error || "EPD loading failed", "error");
         } else if (status.status === "paused") {
-          refreshButton.disabled = false;
-          refreshButton.querySelector("span:last-child").textContent = "Resume EPD loading";
           text.textContent = `Live EPD loading paused${countNote}`;
-        } else if (status.status === "running") {
-          refreshButton.disabled = true;
-          refreshButton.querySelector("span:last-child").textContent = "Loading EPD sources...";
         }
       } catch (err) {
         text.textContent = `Unable to read EPD loading status: ${err.message}`;
@@ -969,12 +1382,81 @@ function setEpdLoading(active, message = "Connecting to live EPD sources...") {
       window.clearInterval(state.epdLoadingPoll);
       state.epdLoadingPoll = null;
     }
+    state.epdLoadingStatus = "idle";
     fill.style.width = "100%";
     pct.textContent = "100%";
     text.textContent = message;
-    refreshButton.disabled = false;
-    refreshButton.querySelector("span:last-child").textContent = "Refresh EPD sources";
+    syncEpdLoadingControls();
     window.setTimeout(() => card.classList.add("hidden"), 1000);
+  }
+}
+
+async function startOrResumeEpdLoading() {
+  if (state.epdLoadingStatus === "paused") {
+    try {
+      await api("/api/epds/refresh/resume", { method: "POST" });
+      state.epdLoadingStatus = "running";
+      syncEpdLoadingControls();
+      toast("EPD loading resumed", "success");
+      if (!state.epdLoadingPoll) setEpdLoading(true, "Resuming live EPD loading...");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+    return;
+  }
+  try {
+    state.epdLoadingStatus = "running";
+    setEpdLoading(true, "Connecting to live EPD sources...");
+    toast("Starting live EPD loading...", "info");
+    await api("/api/epds/refresh/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace_id: state.workspaceId }),
+    });
+  } catch (err) {
+    if (String(err.message).toLowerCase().includes("already running")) {
+      state.epdLoadingStatus = "running";
+      setEpdLoading(true, "Live EPD loading already running...");
+      toast("Live EPD loading is already running", "info");
+    } else {
+      setEpdLoading(false, `EPD loading failed: ${err.message}`);
+      document.getElementById("epd-loading-card").classList.remove("hidden");
+      toast(err.message, "error");
+    }
+  }
+}
+
+async function syncEpdStatusNow() {
+  try {
+    const status = await api("/api/epds/loading");
+    state.epdLoadingStatus = status.status || "idle";
+    syncEpdLoadingControls();
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+async function pauseEpdLoading() {
+  try {
+    await api("/api/epds/refresh/pause", { method: "POST" });
+    state.epdLoadingStatus = "paused";
+    syncEpdLoadingControls();
+    toast("EPD loading paused", "info");
+  } catch (err) {
+    toast(err.message, "error");
+    await syncEpdStatusNow();
+  }
+}
+
+async function stopEpdLoading() {
+  try {
+    await api("/api/epds/refresh/stop", { method: "POST" });
+    state.epdLoadingStatus = "stopped";
+    syncEpdLoadingControls();
+    toast("Stopping EPD loading...", "info");
+  } catch (err) {
+    toast(err.message, "error");
+    await syncEpdStatusNow();
   }
 }
 
@@ -982,6 +1464,8 @@ async function loadEpds() {
   try {
     await fetchAndRenderEpds();
     const loading = await api("/api/epds/loading");
+    state.epdLoadingStatus = loading.status || "idle";
+    syncEpdLoadingControls();
     if (loading.status === "running" || loading.status === "paused") {
       setEpdLoading(true, loading.text || "Live EPD loading in progress...");
     }
@@ -1012,19 +1496,162 @@ function renderEpdTable() {
   document.getElementById("epd-kpi-countries").textContent = new Set(records.map((r) => r.country || "AU")).size;
 
   renderPagination("epd-pagination", filtered, "epdLibrary", "EPDs", (slice) => {
-    document.getElementById("table-epds").innerHTML = buildTable(
-      ["EPD ID", "Product", "Material", "Type", "Unit", "GWP (A1-A3)", "Country", "Source"],
-      slice.map((r) => [
-        r.epd_id,
-        r.name,
-        r.material_class,
-        (r.tier_type || "").replace(/_/g, " "),
-        r.declared_unit,
-        Number(r.gwp_total).toFixed(3),
-        r.country || "AU",
-        r.source || "",
-      ])
-    );
+    const tableEl = document.getElementById("table-epds");
+    if (!slice.length) {
+      tableEl.innerHTML = `<div style="padding:18px;color:#64748B;font-size:13px;">No matching records.</div>`;
+      return;
+    }
+    tableEl.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>EPD ID</th><th>Product</th><th>Material</th><th>Type</th><th>Unit</th><th>GWP (A1-A3)</th><th>Country</th><th>Source</th><th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${slice.map((r) => `
+            <tr>
+              <td>${esc(r.epd_id)}</td>
+              <td>${esc(r.name)}</td>
+              <td>${esc(r.material_class)}</td>
+              <td>${esc((r.tier_type || "").replace(/_/g, " "))}</td>
+              <td>${esc(r.declared_unit)}</td>
+              <td>${Number(r.gwp_total).toFixed(3)}</td>
+              <td>${esc(r.country || "AU")}</td>
+              <td>${esc(r.source || "")}</td>
+              <td>
+                <div class="table-actions">
+                  <button type="button" class="btn-secondary btn-icon epd-edit-btn" data-epd-id="${esc(r.epd_id)}" title="Edit EPD">
+                    <span class="material-symbols-rounded" style="font-size:15px;">edit</span>
+                    <span>Edit</span>
+                  </button>
+                  <button type="button" class="btn-danger-outline btn-icon epd-delete-btn" data-epd-id="${esc(r.epd_id)}" title="Delete EPD">
+                    <span class="material-symbols-rounded" style="font-size:15px;">delete</span>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  });
+}
+
+function openEpdModal(mode, record = null) {
+  state.epdModalMode = mode;
+  state.epdEditingId = mode === "edit" && record ? record.epd_id : null;
+  document.getElementById("epd-modal-title").textContent = mode === "edit" ? `Edit EPD · ${record.epd_id}` : "Add EPD record";
+  document.getElementById("epd-modal-submit").textContent = mode === "edit" ? "Update EPD" : "Add EPD";
+  const errEl = document.getElementById("epd-form-error");
+  errEl.classList.add("hidden");
+  errEl.textContent = "";
+
+  const idInput = document.getElementById("epd-f-id");
+  idInput.value = record?.epd_id || "";
+  idInput.disabled = mode === "edit";
+  document.getElementById("epd-f-material").value = record?.material_class || "";
+  document.getElementById("epd-f-name").value = record?.name || "";
+  document.getElementById("epd-f-tier").value = record?.tier_type || "product_specific";
+  document.getElementById("epd-f-pcr").value = record?.pcr || "EN 15804+A2";
+  document.getElementById("epd-f-unit").value = record?.declared_unit || "m3";
+  document.getElementById("epd-f-gwp").value = record?.gwp_total ?? "";
+  document.getElementById("epd-f-modules").value = Array.isArray(record?.modules) ? record.modules.join(", ") : "A1-A3";
+  document.getElementById("epd-f-valid").value = record?.valid_until || new Date(Date.now() + 365 * 86400000 * 5).toISOString().slice(0, 10);
+  document.getElementById("epd-f-country").value = record?.country || "AU";
+  document.getElementById("epd-f-source").value = record?.source || "Manual EPD Entry";
+  document.getElementById("epd-f-density").value = record?.density_kg_m3 ?? "";
+  document.getElementById("epd-f-thickness").value = record?.thickness_m ?? "";
+  document.getElementById("epd-f-fossil").value = record?.gwp_fossil ?? "";
+  document.getElementById("epd-f-biogenic").value = record?.gwp_biogenic ?? "";
+  document.getElementById("epd-f-luluc").value = record?.gwp_luluc ?? "";
+
+  openModal("epd-modal");
+}
+
+function parseOptionalFloat(id) {
+  const raw = document.getElementById(id).value.trim();
+  if (raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+async function submitEpdForm(e) {
+  e.preventDefault();
+  const errEl = document.getElementById("epd-form-error");
+  errEl.classList.add("hidden");
+
+  const modules = document.getElementById("epd-f-modules").value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!modules.length) {
+    errEl.textContent = "Provide at least one module (e.g. A1-A3).";
+    errEl.classList.remove("hidden");
+    return;
+  }
+
+  const payload = {
+    epd_id: document.getElementById("epd-f-id").value.trim(),
+    material_class: document.getElementById("epd-f-material").value.trim(),
+    name: document.getElementById("epd-f-name").value.trim(),
+    tier_type: document.getElementById("epd-f-tier").value,
+    pcr: document.getElementById("epd-f-pcr").value.trim(),
+    declared_unit: document.getElementById("epd-f-unit").value,
+    gwp_total: Number(document.getElementById("epd-f-gwp").value),
+    modules,
+    valid_until: document.getElementById("epd-f-valid").value,
+    country: document.getElementById("epd-f-country").value.trim() || "AU",
+    source: document.getElementById("epd-f-source").value.trim() || "Manual EPD Entry",
+    density_kg_m3: parseOptionalFloat("epd-f-density"),
+    thickness_m: parseOptionalFloat("epd-f-thickness"),
+    gwp_fossil: parseOptionalFloat("epd-f-fossil"),
+    gwp_biogenic: parseOptionalFloat("epd-f-biogenic"),
+    gwp_luluc: parseOptionalFloat("epd-f-luluc"),
+  };
+  if (state.epds.selectedHash) payload.corpus_hash = state.epds.selectedHash;
+
+  try {
+    if (state.epdModalMode === "edit" && state.epdEditingId) {
+      await api(`/api/epds/${encodeURIComponent(state.epdEditingId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast(`Updated EPD "${state.epdEditingId}"`, "success");
+    } else {
+      await api("/api/epds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast(`Added EPD "${payload.epd_id}"`, "success");
+    }
+    closeModal("epd-modal");
+    await fetchAndRenderEpds();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+}
+
+function requestDeleteEpd(epdId) {
+  showConfirmModal({
+    title: "Delete EPD record",
+    message: `Are you sure you want to delete EPD "${epdId}" from the library?`,
+    confirmText: "Delete EPD",
+    onConfirm: async () => {
+      try {
+        const qs = state.epds.selectedHash ? `?corpus_hash=${encodeURIComponent(state.epds.selectedHash)}` : "";
+        await api(`/api/epds/${encodeURIComponent(epdId)}${qs}`, { method: "DELETE" });
+        closeModal("confirm-modal");
+        await fetchAndRenderEpds();
+        toast(`Deleted EPD "${epdId}"`, "success");
+      } catch (err) {
+        closeModal("confirm-modal");
+        toast(err.message, "error");
+      }
+    },
   });
 }
 
@@ -1157,6 +1784,21 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("new-workspace-btn").addEventListener("click", createWorkspace);
+  document.getElementById("rename-workspace-btn").addEventListener("click", openRenameWorkspaceModal);
+  document.getElementById("delete-workspace-btn").addEventListener("click", requestDeleteWorkspace);
+  document.getElementById("ws-rename-form").addEventListener("submit", submitRenameWorkspace);
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+  });
+  document.getElementById("confirm-modal-submit").addEventListener("click", () => {
+    if (typeof state.confirmCallback === "function") {
+      const fn = state.confirmCallback;
+      state.confirmCallback = null;
+      fn();
+    }
+  });
+
   const wsDropdown = document.getElementById("ws-dropdown");
   const wsMenu = document.getElementById("ws-dropdown-menu");
   document.getElementById("ws-dropdown-trigger").addEventListener("click", (e) => {
@@ -1190,6 +1832,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("start-assessment-btn").addEventListener("click", startAssessment);
+  document.getElementById("pause-assessment-btn").addEventListener("click", pauseAssessment);
+  document.getElementById("stop-assessment-btn").addEventListener("click", stopAssessment);
+  document.getElementById("live-pause-btn").addEventListener("click", pauseAssessment);
+  document.getElementById("live-resume-btn").addEventListener("click", resumeAssessment);
+  document.getElementById("live-stop-btn").addEventListener("click", stopAssessment);
+
+  document.getElementById("review-unsaved-first-btn").addEventListener("click", () => {
+    state.reviewFilterUnsavedFirst = !state.reviewFilterUnsavedFirst;
+    state.pagination.revMat.page = 1;
+    state.pagination.revOther.page = 1;
+    renderReviewView();
+  });
+  document.getElementById("review-unsaved-only-btn").addEventListener("click", () => {
+    state.reviewFilterUnsavedOnly = !state.reviewFilterUnsavedOnly;
+    state.pagination.revMat.page = 1;
+    state.pagination.revOther.page = 1;
+    renderReviewView();
+  });
   document.getElementById("rerun-from-review-btn").addEventListener("click", () => {
     switchPage("assessment");
     startAssessment();
@@ -1208,26 +1868,24 @@ document.addEventListener("DOMContentLoaded", () => {
       renderEpdTable();
     });
   });
-  document.getElementById("refresh-epds-btn").addEventListener("click", async () => {
-    try {
-      setEpdLoading(true, "Connecting to live EPD sources...");
-      toast("Starting live EPD refresh...", "info");
-      await api("/api/epds/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workspace_id: state.workspaceId }),
-      });
-    } catch (err) {
-      if (String(err.message).toLowerCase().includes("already running")) {
-        setEpdLoading(true, "Live EPD loading already running...");
-        toast("Live EPD loading is already running", "info");
-      } else {
-        setEpdLoading(false, `EPD loading failed: ${err.message}`);
-        document.getElementById("epd-loading-card").classList.remove("hidden");
-        toast(err.message, "error");
-      }
+  document.getElementById("add-epd-btn").addEventListener("click", () => openEpdModal("create"));
+  document.getElementById("epd-form").addEventListener("submit", submitEpdForm);
+  document.getElementById("table-epds").addEventListener("click", (e) => {
+    const editBtn = e.target.closest(".epd-edit-btn");
+    if (editBtn) {
+      const rec = state.epds.records.find((r) => r.epd_id === editBtn.dataset.epdId);
+      if (rec) openEpdModal("edit", rec);
+      return;
+    }
+    const delBtn = e.target.closest(".epd-delete-btn");
+    if (delBtn) {
+      requestDeleteEpd(delBtn.dataset.epdId);
     }
   });
+  document.getElementById("refresh-epds-btn").addEventListener("click", startOrResumeEpdLoading);
+  document.getElementById("epd-card-pause-btn").addEventListener("click", pauseEpdLoading);
+  document.getElementById("epd-card-resume-btn").addEventListener("click", startOrResumeEpdLoading);
+  document.getElementById("epd-card-stop-btn").addEventListener("click", stopEpdLoading);
 
   document.getElementById("history-run-select").addEventListener("change", (e) => loadRunDetail(e.target.value));
 

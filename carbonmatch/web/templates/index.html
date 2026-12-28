@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20,500,0,0" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='2') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='4') }}" />
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -59,6 +59,16 @@
           <span class="material-symbols-rounded ws-dropdown-chevron">expand_more</span>
         </button>
         <div id="ws-dropdown-menu" class="ws-dropdown-menu hidden"></div>
+      </div>
+      <div id="ws-actions-row" class="ws-actions-row">
+        <button type="button" id="rename-workspace-btn" class="btn-secondary btn-sm flex-1" title="Rename active workspace">
+          <span class="material-symbols-rounded">edit</span>
+          <span>Rename</span>
+        </button>
+        <button type="button" id="delete-workspace-btn" class="btn-danger-outline btn-sm flex-1" title="Delete active workspace">
+          <span class="material-symbols-rounded">delete</span>
+          <span>Delete</span>
+        </button>
       </div>
 
       <hr class="sidebar-divider" />
@@ -110,10 +120,24 @@
         <div id="live-job-card" class="card live-job-card hidden">
           <div class="live-job-header">
             <div class="live-job-title-wrap">
-              <span class="live-dot"></span>
-              <span class="live-job-kicker">Live Assessment Running</span>
+              <span id="live-dot" class="live-dot"></span>
+              <span id="live-job-kicker" class="live-job-kicker">Live Assessment Running</span>
             </div>
-            <span id="live-pct-badge" class="pill pill-success">0%</span>
+            <div class="live-job-header-actions">
+              <button type="button" id="live-pause-btn" class="btn-warning-outline btn-sm">
+                <span class="material-symbols-rounded">pause</span>
+                <span>Pause</span>
+              </button>
+              <button type="button" id="live-resume-btn" class="btn-secondary btn-sm hidden">
+                <span class="material-symbols-rounded">play_arrow</span>
+                <span>Resume</span>
+              </button>
+              <button type="button" id="live-stop-btn" class="btn-danger-outline btn-sm">
+                <span class="material-symbols-rounded">stop</span>
+                <span>Stop</span>
+              </button>
+              <span id="live-pct-badge" class="pill pill-success">0%</span>
+            </div>
           </div>
           <div id="live-progress-text" class="live-progress-text">Starting assessment...</div>
           <div class="progress-track">
@@ -151,6 +175,7 @@
             </div>
 
             <div id="ifc-loaded-box" class="mt-12"></div>
+            <div id="ifc-validations-box" class="validation-summary-box hidden"></div>
           </div>
 
           <div class="card">
@@ -169,11 +194,24 @@
                 <span id="ready-review-badge" class="pill pill-neutral">None</span>
               </div>
             </div>
+
+            <div id="material-resolution-box" class="resolution-panel hidden"></div>
+
             <p class="card-note">GWP calculation waits until every required material and factor review is resolved.</p>
-            <button id="start-assessment-btn" class="btn-primary w-full" disabled>
-              <span class="material-symbols-rounded">play_arrow</span>
-              <span>Start assessment</span>
-            </button>
+            <div class="control-btn-group">
+              <button id="start-assessment-btn" class="btn-primary flex-2" disabled>
+                <span class="material-symbols-rounded">play_arrow</span>
+                <span>Start assessment</span>
+              </button>
+              <button type="button" id="pause-assessment-btn" class="btn-warning-outline" disabled>
+                <span class="material-symbols-rounded">pause</span>
+                <span>Pause</span>
+              </button>
+              <button type="button" id="stop-assessment-btn" class="btn-danger-outline" disabled>
+                <span class="material-symbols-rounded">stop</span>
+                <span>Stop</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -196,10 +234,21 @@
 
           <div class="review-action-bar">
             <p class="card-note m-0">Save decisions below, then rerun the assessment to recalculate GWP.</p>
-            <button id="rerun-from-review-btn" class="btn-primary">
-              <span class="material-symbols-rounded">refresh</span>
-              <span>Rerun assessment</span>
-            </button>
+            <div class="review-action-controls">
+              <button type="button" id="review-unsaved-first-btn" class="filter-toggle-btn active" aria-pressed="true" title="Dynamically keep unsaved items at the top of the queue">
+                <span class="material-symbols-rounded">vertical_align_top</span>
+                <span>Unsaved first</span>
+                <span id="review-unsaved-count-pill" class="pill pill-warning">0</span>
+              </button>
+              <button type="button" id="review-unsaved-only-btn" class="filter-toggle-btn" aria-pressed="false" title="Show only unsaved review items">
+                <span class="material-symbols-rounded">filter_alt</span>
+                <span>Unsaved only</span>
+              </button>
+              <button id="rerun-from-review-btn" class="btn-primary">
+                <span class="material-symbols-rounded">refresh</span>
+                <span>Rerun assessment</span>
+              </button>
+            </div>
           </div>
 
           <div class="tabs-bar" id="review-tabs">
@@ -291,20 +340,40 @@
                 <span class="pill pill-neutral">EC3 (Roadmap)</span>
               </div>
             </div>
-            <button id="refresh-epds-btn" class="btn-primary">
-              <span class="material-symbols-rounded">sync</span>
-              <span>Refresh EPD sources</span>
-            </button>
+            <div class="epd-toolbar-actions">
+              <button type="button" id="add-epd-btn" class="btn-secondary">
+                <span class="material-symbols-rounded">add</span>
+                <span>Add EPD</span>
+              </button>
+              <button type="button" id="refresh-epds-btn" class="btn-primary">
+                <span class="material-symbols-rounded">play_arrow</span>
+                <span>Start EPD load</span>
+              </button>
+            </div>
           </div>
         </div>
 
         <div id="epd-loading-card" class="card epd-loading-card hidden">
           <div class="epd-loading-header">
             <div class="live-job-title-wrap">
-              <span class="live-dot"></span>
-              <span class="live-job-kicker">Loading live EPD sources</span>
+              <span id="epd-live-dot" class="live-dot"></span>
+              <span id="epd-live-kicker" class="live-job-kicker">Loading live EPD sources</span>
             </div>
-            <span id="epd-loading-pct" class="pill pill-success">0%</span>
+            <div class="live-job-header-actions">
+              <button type="button" id="epd-card-pause-btn" class="btn-warning-outline btn-sm">
+                <span class="material-symbols-rounded">pause</span>
+                <span>Pause</span>
+              </button>
+              <button type="button" id="epd-card-resume-btn" class="btn-secondary btn-sm hidden">
+                <span class="material-symbols-rounded">play_arrow</span>
+                <span>Resume</span>
+              </button>
+              <button type="button" id="epd-card-stop-btn" class="btn-danger-outline btn-sm">
+                <span class="material-symbols-rounded">stop</span>
+                <span>Stop</span>
+              </button>
+              <span id="epd-loading-pct" class="pill pill-success">0%</span>
+            </div>
           </div>
           <div id="epd-loading-text" class="live-progress-text">Connecting to live EPD sources...</div>
           <div class="progress-track">
@@ -361,6 +430,145 @@
     </main>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js', v='2') }}"></script>
+  <!-- Workspace Rename Modal -->
+  <div id="workspace-rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ws-rename-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="ws-rename-title" class="modal-title">Rename workspace</h3>
+        <button type="button" class="modal-close-btn" data-close-modal="workspace-rename-modal" aria-label="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <form id="ws-rename-form">
+        <div class="modal-body">
+          <label for="ws-rename-input" class="form-label">Workspace name</label>
+          <input type="text" id="ws-rename-input" class="input-field w-full" placeholder="e.g. Sydney Office Tower v2" maxlength="120" required />
+          <div id="ws-rename-error" class="form-error hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="workspace-rename-modal">Cancel</button>
+          <button type="submit" class="btn-primary">Save name</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reusable Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="confirm-modal-title" class="modal-title">Confirm action</h3>
+        <button type="button" class="modal-close-btn" data-close-modal="confirm-modal" aria-label="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-message" class="card-note m-0"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal="confirm-modal">Cancel</button>
+        <button type="button" id="confirm-modal-submit" class="btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add / Edit EPD Modal -->
+  <div id="epd-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="epd-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="epd-modal-title" class="modal-title">Add EPD record</h3>
+        <button type="button" class="modal-close-btn" data-close-modal="epd-modal" aria-label="Close">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+      <form id="epd-form">
+        <div class="modal-body">
+          <div id="epd-form-error" class="form-error hidden mb-16"></div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="epd-f-id" class="form-label">EPD ID *</label>
+              <input type="text" id="epd-f-id" class="input-field" placeholder="e.g. EPD-AU-0001" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-material" class="form-label">Material class *</label>
+              <input type="text" id="epd-f-material" class="input-field" placeholder="e.g. concrete_32mpa" required />
+            </div>
+            <div class="form-field form-span-2">
+              <label for="epd-f-name" class="form-label">Product name *</label>
+              <input type="text" id="epd-f-name" class="input-field" placeholder="e.g. Ready-Mix Concrete 32 MPa" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-tier" class="form-label">Tier type *</label>
+              <select id="epd-f-tier" class="input-field" required>
+                <option value="product_specific">Product specific</option>
+                <option value="industry_average">Industry average</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="epd-f-pcr" class="form-label">PCR *</label>
+              <input type="text" id="epd-f-pcr" class="input-field" placeholder="e.g. EN 15804+A2" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-unit" class="form-label">Declared unit *</label>
+              <select id="epd-f-unit" class="input-field" required>
+                <option value="m3">m3</option>
+                <option value="m2">m2</option>
+                <option value="t">t</option>
+                <option value="kg">kg</option>
+                <option value="m">m</option>
+                <option value="each">each</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="epd-f-gwp" class="form-label">GWP total (kgCO2e) *</label>
+              <input type="number" step="any" id="epd-f-gwp" class="input-field" placeholder="0.000" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-modules" class="form-label">Modules (comma-separated) *</label>
+              <input type="text" id="epd-f-modules" class="input-field" placeholder="A1-A3" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-valid" class="form-label">Valid until (YYYY-MM-DD) *</label>
+              <input type="date" id="epd-f-valid" class="input-field" required />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-country" class="form-label">Country</label>
+              <input type="text" id="epd-f-country" class="input-field" placeholder="AU" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-source" class="form-label">Source</label>
+              <input type="text" id="epd-f-source" class="input-field" placeholder="Manual EPD Entry" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-density" class="form-label">Density (kg/m3)</label>
+              <input type="number" step="any" id="epd-f-density" class="input-field" placeholder="Optional" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-thickness" class="form-label">Thickness (m)</label>
+              <input type="number" step="any" id="epd-f-thickness" class="input-field" placeholder="Optional" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-fossil" class="form-label">GWP fossil</label>
+              <input type="number" step="any" id="epd-f-fossil" class="input-field" placeholder="Optional" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-biogenic" class="form-label">GWP biogenic</label>
+              <input type="number" step="any" id="epd-f-biogenic" class="input-field" placeholder="Optional" />
+            </div>
+            <div class="form-field">
+              <label for="epd-f-luluc" class="form-label">GWP LULUC</label>
+              <input type="number" step="any" id="epd-f-luluc" class="input-field" placeholder="Optional" />
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="epd-modal">Cancel</button>
+          <button type="submit" id="epd-modal-submit" class="btn-primary">Save EPD</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js', v='9') }}"></script>
 </body>
 </html>

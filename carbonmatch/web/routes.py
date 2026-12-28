@@ -147,6 +147,8 @@ def _start_epd_refresh_job(store: SQLiteWorkspaceStore, ws_id: str) -> tuple[dic
 
         def _on_record(rec: EPDRecord) -> None:
             nonlocal loaded_count
+            if EPD_STOP_EVENT.is_set():
+                raise EPDFetchStopped("Live EPD loading stopped by user")
             worker_store.save_epd_record(
                 rec.model_dump(mode="json"),
                 corpus_hash=selected_hash,
@@ -159,7 +161,8 @@ def _start_epd_refresh_job(store: SQLiteWorkspaceStore, ws_id: str) -> tuple[dic
 
         def _on_progress(pct: int, text: str) -> None:
             with EPD_LOADING_STATUS_LOCK:
-                if EPD_LOADING_STATUS.get("status") == "paused":
+                cur = EPD_LOADING_STATUS.get("status")
+                if cur in ("paused", "stopped"):
                     EPD_LOADING_STATUS["pct"] = pct
                     return
                 EPD_LOADING_STATUS.update(
