@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 from carbonmatch.config import cfg
@@ -57,12 +58,26 @@ def _get_s3_client() -> Any:
         return _S3_CLIENT
 
 
+def _local_path(key: str) -> Path:
+    """Resolve a storage key inside the local uploads directory."""
+    root = cfg.local_uploads_dir.resolve()
+    target = (root / key.lstrip("/\\")).resolve()
+    if root != target and root not in target.parents:
+        raise ValueError(f"Invalid storage key path: {key}")
+    return target
+
+
 def upload_bytes(
     key: str,
     data: bytes,
     content_type: str = "application/octet-stream",
 ) -> None:
-    """Upload raw bytes to the configured S3 bucket."""
+    """Upload raw bytes to local disk (dev) or the configured S3 bucket (prod)."""
+    if cfg.is_dev:
+        target = _local_path(key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return
     client = _get_s3_client()
     client.put_object(
         Bucket=cfg.s3_bucket_name,
@@ -73,8 +88,16 @@ def upload_bytes(
 
 
 def delete_object(key: str) -> None:
-    """Best-effort delete of an object from the configured S3 bucket."""
-    if not s3_enabled() or not key:
+    """Best-effort delete of an object from local disk (dev) or the configured S3 bucket (prod)."""
+    if not key:
+        return
+    if cfg.is_dev:
+        try:
+            _local_path(key).unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("Failed to delete local object %s: %s", key, exc)
+        return
+    if not s3_enabled():
         return
     try:
         client = _get_s3_client()
@@ -84,12 +107,14 @@ def delete_object(key: str) -> None:
 
 
 def upload_ifc_bytes(key: str, data: bytes) -> None:
-    """Upload raw IFC bytes to the configured S3 bucket."""
+    """Upload raw IFC bytes to local disk (dev) or the configured S3 bucket (prod)."""
     upload_bytes(key, data, content_type="application/octet-stream")
 
 
 def download_ifc_bytes(key: str) -> bytes:
-    """Download raw IFC bytes from the configured S3 bucket."""
+    """Download raw IFC bytes from local disk (dev) or the configured S3 bucket (prod)."""
+    if cfg.is_dev:
+        return _local_path(key).read_bytes()
     client = _get_s3_client()
     response = client.get_object(Bucket=cfg.s3_bucket_name, Key=key)
     return response["Body"].read()
