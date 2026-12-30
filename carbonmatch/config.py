@@ -29,6 +29,15 @@ def _env_int(name: str, default: int) -> int:
 
 @dataclass
 class Config:
+    # Environment mode: "dev" forces local SQLite & local uploads; "prod" uses configured remote services
+    app_env: str = field(
+        default_factory=lambda: os.getenv("APP_ENV", "dev").strip().lower() or "dev"
+    )
+
+    @property
+    def is_dev(self) -> bool:
+        return self.app_env in {"dev", "development", "local"}
+
     # Model settings (Section 8.2)
     model_interpret: str = field(
         default_factory=lambda: os.getenv("CARBONMATCH_MODEL_INTERPRET", "claude-haiku-5-5")
@@ -88,6 +97,11 @@ class Config:
             os.getenv("CARBONMATCH_DB_PATH", str(BASE_DIR / "data" / "carbonmatch.db"))
         )
     )
+    local_uploads_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("CARBONMATCH_UPLOADS_DIR", str(BASE_DIR / "data" / "uploads"))
+        )
+    )
     epd_index_path: Path = field(
         default_factory=lambda: Path(
             os.getenv("CARBONMATCH_EPD_CORPUS", str(BASE_DIR / "data" / "epd-index.json"))
@@ -113,6 +127,8 @@ class Config:
 
     @property
     def s3_enabled(self) -> bool:
+        if self.is_dev:
+            return False
         return bool(
             self.s3_endpoint_url
             and self.s3_bucket_name
@@ -157,6 +173,8 @@ class Config:
 
     @property
     def mysql_enabled(self) -> bool:
+        if self.is_dev:
+            return False
         if self.db_url and self.db_url.lower().startswith("mysql"):
             return True
         return bool(self.db_host and self.db_username and self.db_password)

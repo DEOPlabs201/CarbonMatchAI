@@ -188,7 +188,17 @@ def stop_assessment_job(workspace_id: str) -> tuple[bool, str | None]:
         job.stop_event.set()
         job.pause_event.set()
         job.status = "stopped"
-        job.progress_text = "Stopping assessment..."
+        job.progress_text = "Assessment stopped"
+        run_id = job.run_id
+    try:
+        SQLiteWorkspaceStore(cfg.db_path).finish_run(
+            workspace_id,
+            run_id,
+            status="stopped",
+            error_text="Assessment stopped by user",
+        )
+    except Exception:
+        pass
     return True, None
 
 
@@ -295,7 +305,10 @@ def start_assessment_job(
                 ):
                     cache_note = " (cached)" if event.cache_hit else ""
                     job.stream_text = f"{event.detail}{cache_note}"
+                prev_text = job.progress_text
                 _update_job_progress(event)
+                if job.status in ("paused", "stopped"):
+                    job.progress_text = prev_text
 
         def stream_listener(
             agent_name: str, model_id: str, kind: str, chunk: str

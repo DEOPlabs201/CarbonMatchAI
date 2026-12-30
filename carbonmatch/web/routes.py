@@ -147,6 +147,8 @@ def _start_epd_refresh_job(store: SQLiteWorkspaceStore, ws_id: str) -> tuple[dic
 
         def _on_record(rec: EPDRecord) -> None:
             nonlocal loaded_count
+            if EPD_STOP_EVENT.is_set():
+                raise EPDFetchStopped("Live EPD loading stopped by user")
             worker_store.save_epd_record(
                 rec.model_dump(mode="json"),
                 corpus_hash=selected_hash,
@@ -159,7 +161,8 @@ def _start_epd_refresh_job(store: SQLiteWorkspaceStore, ws_id: str) -> tuple[dic
 
         def _on_progress(pct: int, text: str) -> None:
             with EPD_LOADING_STATUS_LOCK:
-                if EPD_LOADING_STATUS.get("status") == "paused":
+                cur = EPD_LOADING_STATUS.get("status")
+                if cur in ("paused", "stopped"):
                     EPD_LOADING_STATUS["pct"] = pct
                     return
                 EPD_LOADING_STATUS.update(
@@ -436,12 +439,13 @@ def upload_ifc(workspace_id: str) -> Response | tuple[Response, int]:
     ifc_size = len(ifc_bytes)
     storage_key: str | None = None
     db_ifc_bytes: bytes | None = ifc_bytes
-    if s3_enabled():
+    if cfg.is_dev or s3_enabled():
         storage_key = build_ifc_storage_key(workspace_id, ifc_hash, filename)
         try:
             upload_ifc_bytes(storage_key, ifc_bytes)
         except Exception as exc:
-            return jsonify({"error": f"Failed to upload IFC file to S3: {exc}"}), 502
+            target_label = "local disk" if cfg.is_dev else "S3"
+            return jsonify({"error": f"Failed to upload IFC file to {target_label}: {exc}"}), 502
         db_ifc_bytes = None
     store.save_inputs(
         workspace_id,
@@ -474,7 +478,8 @@ def run_workspace_assessment(workspace_id: str) -> Response | tuple[Response, in
         try:
             ifc_bytes = download_ifc_bytes(str(ifc_storage_key))
         except Exception as exc:
-            return jsonify({"error": f"Failed to download IFC file from S3: {exc}"}), 502
+            source_label = "local disk" if cfg.is_dev else "S3"
+            return jsonify({"error": f"Failed to download IFC file from {source_label}: {exc}"}), 502
 
     answers = {
         k: deserialize_answer(v)
@@ -892,7 +897,7 @@ def get_workspace_run(
             "run_id": run["run_id"],
             "status": run["status"],
             "started_at": run["started_at"],
-            "finished_at": run["finished_at"],
+            "finished_at": run.get("completed_at"),
             "error_text": run["error_text"],
             "events": run["events"],
             "summary": summary,
